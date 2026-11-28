@@ -21,15 +21,13 @@ APK 直接下载：[`repo` 分支](https://github.com/Xun2202/xun-anime-extensio
 通过 HTTPS 连接自己的 Jellyfin。用普通播放账号浏览、搜索和原画播放，支持系统信任的证书和私有 CA。设置界面支持中文和英文。配置、限制与测试见 [使用说明](src/all/jellyfinxun/README.md)。
 
 
-### Idol Complex Xun 与 Sankaku Complex Xun（各 v1，APK 14.1）
+### Idol Complex Xun 与 Sankaku Complex Xun（各 v2，APK 14.2）
 
-两款 Anikku 来源均支持图片、GIF 和视频，可从热门、最新和标签搜索进入，同一帖子使用固定的书架地址。筛选器可以单独看图片、GIF 或视频，来源设置可以修改默认显示的内容。
+两款 Anikku 来源均支持图片、GIF 和视频。进入来源后，「热门」显示 Explore，「最近更新」显示网站的 For You。「筛选」可切到 Books 或 Collections，并可选 Popular、Top、我的收藏、我发布的、正在关注等入口。支持内容分级与最低评分。帖子可叠加媒体类型和发布日期，图集也支持发布日期。
 
-- 图片打开原始文件，由 Anikku 的播放器持续显示。GIF 可循环播放，视频沿用播放器的进度和画质选择。
-- 登录时从来源浏览页右上角选择 **在 WebView 中打开**，在站点完成登录并回到 Anikku。扩展复用并续期网站会话，登录后可在筛选中启用 **只看我的收藏**。两个站的会话分别管理。
-- 登录前可浏览公开内容。站点要求登录或账号权限的帖子会在打开时给出提示。
-
-刷新扩展仓库后搜索 **Idol Complex Xun** 和 **Sankaku Complex Xun**，分别安装并信任插件。两款各有独立图标。
+- 单个帖子可以打开原始图片或播放视频。GIF 循环播放。Books 按站点页码混合显示图片与视频。Collections 的帖子在内容列表，图集和系列从详情页的「推荐」进入。
+- 来源设置中的 **账号** 提供账密登录与 WebView 登录。账密提交给该站的官方登录服务，扩展保存对应站点会话并自动续期。需要站点额外验证的账号可以在 WebView 完成登录。登录后可切到个人收藏和发布列表。
+- 两款各有独立图标。在 Anikku 刷新 Xun 扩展仓库，搜索 **Idol Complex Xun** 或 **Sankaku Complex Xun** 后安装或更新。
 
 ### XNXX Xun — `src/all/xnxxxun`（v1，APK 14.1）
 

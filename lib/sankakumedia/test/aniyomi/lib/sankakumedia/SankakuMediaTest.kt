@@ -44,13 +44,13 @@ class SankakuMediaTest {
             }
         }
         val tags = catalogTags(" park file_type:video order:popular ", MediaType.IMAGE, "order:date", null)
-        val first = server.api.list(tags, 1, null)
-        assertEquals(listOf(MediaType.IMAGE, MediaType.VIDEO, MediaType.GIF), first.posts.map { it.type })
-        assertEquals(42_000L, first.posts.first().timeMillis)
-        assertEquals("https://cs.sankakucomplex.com/p.jpg", first.posts.first().preview)
+        val first = server.api.list(tags, SitePage())
+        assertEquals(listOf(MediaType.IMAGE, MediaType.VIDEO, MediaType.GIF), first.items.map { it.type })
+        assertEquals(42_000L, first.items.first().timeMillis)
+        assertEquals("https://cs.sankakucomplex.com/p.jpg", first.items.first().preview)
         val cursor = SankakuCursors().apply { update(tags, 1, first.next) }
         assertNull(cursor.get("another query", 2))
-        assertNull(server.api.list(tags, 2, cursor.get(tags, 2)).next)
+        assertNull(server.api.list(tags, cursor.get(tags, 2)!!).next)
         assertEquals("park fav:my_name", catalogTags("park fav:someone", MediaType.ALL, null, "my_name"))
     }
 
@@ -147,6 +147,135 @@ class SankakuMediaTest {
         assertFalse(server.api.hasWebsiteSession())
     }
 
+    @Test
+    fun officialRecommendedAndAlbumRoutes() = runBlocking {
+        val server = Fixture()
+        server.respond = { req ->
+            when (req.url.encodedPath) {
+                "/v2/posts/keyset" -> {
+                    assertEquals("true", req.url.queryParameter("is_recommendation"))
+                    assertEquals("file_type:video rating:s date:2025-01-01..2025-01-05", req.url.queryParameter("tags"))
+                    json("""{"data":[{"id":"Clip","file_type":"video/mp4","total_score":42}],"meta":{"next":"rec-2"}}""")
+                }
+                "/pools/keyset" -> {
+                    assertEquals("order:quality", req.url.queryParameter("tags"))
+                    json("""{"meta":{"next":"book-2"},"data":[{"id":"Book","name_en":"Album","post_count":3,"total_score":54}]}""")
+                }
+                "/pools/Book" -> {
+                    json(
+                        """{"name_en":"Album","id":"Book","post_count":3,
+                    "posts":[{"id":"Anim","file_type":"image/gif","sequence":2},{"id":"Still","file_type":"image/jpeg","sequence":0},{"id":"Clip","file_type":"video/mp4","sequence":1}]}""",
+                    )
+                }
+                else -> {
+                    error("Unexpected request")
+                }
+            }
+        }
+        val days = dateSelection("2025-01-01..2025-01-05", null)
+        val tags = catalogTags("", MediaType.VIDEO, null, null, rating = "s", date = days)
+        val rec = server.api.list(tags, SitePage(), Feed.FOR_YOU)
+        assertEquals(42L, rec.items.single().score)
+        assertEquals("rec-2", rec.next?.cursor)
+        val books = server.api.listBooks("order:quality", SitePage())
+        assertEquals("book-2", books.next?.cursor)
+        assertEquals("Album", books.items.single().name)
+        val book = server.api.book("Book")
+        assertEquals(listOf(1, 2, 3), book.pages.map { it.number })
+        assertEquals(listOf("/posts/Still", "/posts/Clip", "/posts/Anim"), book.pages.map { it.post.path })
+        assertTrue(runCatching { dateSelection("2026-02-29", null) }.exceptionOrNull() is IOException)
+        assertTrue(runCatching { dateSelection("2025-01-07..2025-01-06", null) }.exceptionOrNull() is IOException)
+    }
+
+    @Test
+    fun collectionRowsKeepTheirReferencedMediaKindsAndEnforceAccess() = runBlocking {
+        val server = Fixture()
+        val collection =
+            """
+            {"id":"Mixed","name":"Mixed collection","is_accessible":true,
+            "post_ids":["PhotoA","ClipB","PhotoA"],"pool_ids":["BookA"],"series_ids":["SeriesA"],"score":33}
+            """.trimIndent()
+        server.respond = { req ->
+            when (req.url.encodedPath) {
+                "/collections" -> {
+                    assertEquals("order:popularity", req.url.queryParameter("tags"))
+                    json("[$collection]")
+                }
+                "/collections/Mixed" -> {
+                    json(collection)
+                }
+                "/collections/Private" -> {
+                    json("""{"id":"Private","is_accessible":false,"post_ids":["not-exposed"]}""")
+                }
+                "/graphql" -> {
+                    assertTrue(Buffer().apply { req.body!!.writeTo(this) }.readUtf8().contains("seriesV2"))
+                    json("""{"data":{"seriesV2":{"name":"Toy series","pools":[{"id":"BookA","nameEn":"Sample"}]}}}""")
+                }
+                else -> {
+                    error("Unexpected request")
+                }
+            }
+        }
+        val first = server.api.listCollections("order:popularity", SitePage())
+        assertNull(first.next)
+        assertEquals(33L, first.items.single().score)
+        val detail = server.api.collection("Mixed")
+        assertEquals(listOf("PhotoA", "ClipB"), detail.postIds)
+        assertEquals(listOf("BookA"), detail.bookIds)
+        assertEquals(listOf("SeriesA"), detail.seriesIds)
+        assertEquals("Toy series", server.api.series("SeriesA").text("name"))
+        assertTrue(runCatching { server.api.collection("Private") }.exceptionOrNull() is IOException)
+    }
+
+    @Test
+    fun passwordGoesOnlyToTheSiteSsoAndOnlyExchangedTokensAreSaved() = runBlocking {
+        val server = Fixture()
+        val requests = mutableListOf<String>()
+        server.respond = { req ->
+            requests += req.url.host
+            assertNull(req.header("Authorization"))
+            val body = Buffer().apply { req.body!!.writeTo(this) }.readUtf8()
+            when (req.url.encodedPath) {
+                "/auth/token" -> {
+                    assertEquals("login.sankakucomplex.com", req.url.host)
+                    assertTrue(body.contains("fixture-pass"))
+                    json("""{"success":true,"access_token":"sso_fixture"}""")
+                }
+                "/sso/token-exchange" -> {
+                    assertEquals("sankakuapi.com", req.url.host)
+                    assertFalse(body.contains("fixture-pass"))
+                    assertTrue(body.contains("sankaku-web-app") && body.contains("sso_fixture"))
+                    json(
+                        """{"success":true,"access_token":"site_only","refresh_token":"site_refresh","current_user":{"name":"native_user"}}""",
+                    )
+                }
+                else -> {
+                    error("Unexpected request")
+                }
+            }
+        }
+        assertEquals("native_user", server.api.signIn("test@example.test", "fixture-pass"))
+        assertEquals(listOf("login.sankakucomplex.com", "sankakuapi.com"), requests)
+        assertEquals(
+            setOf("site_only", "site_refresh"),
+            server.store
+                .loadForRequest(server.site)
+                .map { it.value }
+                .toSet(),
+        )
+
+        server.respond = { SankakuApi.ApiResponse(401, """{"code":"mfa_fixture"}""") }
+        val error = runCatching { server.api.signIn("test@example.test", "fixture-pass") }.exceptionOrNull()
+        assertTrue(error is SankakuApi.LoginFailure && error.message.orEmpty().contains("内置网页"))
+        assertEquals(
+            setOf("site_only", "site_refresh"),
+            server.store
+                .loadForRequest(server.site)
+                .map { it.value }
+                .toSet(),
+        )
+    }
+
     private class Fixture(
         website: String = "www.sankakucomplex.com",
         apiHost: String = "sankakuapi.com",
@@ -154,7 +283,16 @@ class SankakuMediaTest {
     ) {
         val site = "https://$website/".toHttpUrl()
         lateinit var respond: (Request) -> SankakuApi.ApiResponse
-        val api = SankakuApi(site, "https://$apiHost/".toHttpUrl(), store, OkHttpClient(), execute = { _, request -> respond(request) })
+        val api =
+            SankakuApi(
+                site,
+                "https://$apiHost/".toHttpUrl(),
+                store,
+                OkHttpClient(),
+                execute = { _, request -> respond(request) },
+                loginOrigin = "https://login.sankakucomplex.com/".toHttpUrl(),
+                loginClientId = "sankaku-web-app",
+            )
     }
 
     private class WebsiteCookies : CookieJar {

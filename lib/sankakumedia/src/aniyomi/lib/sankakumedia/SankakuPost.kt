@@ -27,19 +27,16 @@ internal data class SankakuPost(
     val durationSeconds: Double?,
     val requiresLogin: Boolean,
     val restricted: Boolean,
+    val score: Long?,
 ) {
     val path: String get() = "/posts/$id"
 
     companion object {
-        private val ID = Regex("[A-Za-z0-9_-]{1,64}")
-
-        fun idFromPath(path: String): String = path.removePrefix("/posts/").also {
-            require(path.startsWith("/posts/") && ID.matches(it)) { "无法识别帖子地址" }
-        }
+        fun idFromPath(path: String): String = itemId("/posts/", path)
 
         fun parse(data: JsonObject): SankakuPost? {
-            val id = data.text("id")?.takeIf(ID::matches) ?: return null
-            if (data.text("status") in setOf("deleted", "blocked", "banned")) return null
+            val id = data.text("id")?.takeIf(ENTRY_ID::matches) ?: return null
+            if (!data.visible()) return null
             val fileType = data.text("file_type").orEmpty().lowercase()
             val type =
                 when {
@@ -69,6 +66,7 @@ internal data class SankakuPost(
                 data.text("video_duration")?.toDoubleOrNull(),
                 data.text("redirect_to_signup") == "true" || data.text("is_restricted_anonymous_upload") == "true",
                 data.text("is_premium") == "true",
+                data.score(),
             )
         }
     }

@@ -7,4 +7,6 @@ class SankakuComplexXun :
         name = "Sankaku Complex Xun",
         baseUrl = "https://www.sankakucomplex.com",
         apiUrl = "https://sankakuapi.com",
+        loginUrl = "https://login.sankakucomplex.com",
+        loginClientId = "sankaku-web-app",
     )
