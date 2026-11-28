@@ -55,7 +55,7 @@ jobs:
       - name: Format extension sources (spotlessApply)
         run: |
           TASKS=$(for m in $MODULES; do printf '%s:spotlessApply ' "$m"; done)
-          ./gradlew $TASKS --no-configuration-cache
+          ./gradlew :lib:sankakumedia:spotlessApply $TASKS --no-configuration-cache
 
       - name: Build extensions
         env:
@@ -65,7 +65,7 @@ jobs:
         run: |
           TASKS=$(for m in $MODULES; do printf '%s:assembleRelease ' "$m"; done)
           echo "Building: $TASKS"
-          ./gradlew :src:all:xnxxxun:testDebugUnitTest --tests '*XnxxXunParserTest' $TASKS
+          ./gradlew :src:all:xnxxxun:testDebugUnitTest --tests '*XnxxXunParserTest' :lib:sankakumedia:testDebugUnitTest $TASKS
 
       - name: Clean up signing key
         if: always()
@@ -86,21 +86,33 @@ jobs:
           path: repo/apk/*.apk
           retention-days: 7
 
-      - name: Verify XNXX Xun signing certificate
+      - name: Verify new extension signatures and index entries
         run: |
           python3 - <<'PY'
-          import json, os, pathlib, re, subprocess
+          import json, os, pathlib, re, subprocess, zipfile
           expected = json.loads(pathlib.Path('repo.json').read_text())['meta']['signingKeyFingerprint']
           apksigner = sorted(pathlib.Path(os.environ['ANDROID_HOME']).glob('build-tools/*/apksigner'))[-1]
-          apks = list(pathlib.Path('src/all/xnxxxun/build/outputs/apk/release').glob('*.apk'))
-          assert len(apks) == 1, 'Expected one signed XNXX Xun APK'
-          output = subprocess.check_output([str(apksigner), 'verify', '--print-certs', str(apks[0])], text=True)
-          match = re.search(r'(?m)^(?:V[0-9]+ )?Signer[^\n]*certificate SHA-256 digest:\s*([0-9A-Fa-f:]+)', output)
-          assert match, 'No signing certificate found in apksigner output: ' + output
-          actual = match.group(1).replace(':', '').lower()
-          assert actual == expected, 'Extension signing certificate differs from repo metadata'
-          print('XNXX Xun APK signature verified:', actual)
-          PY
+          index = {item['pkg']: item for item in json.loads(pathlib.Path('repo/index.min.json').read_text())}
+          for module, label, base_url in (
+              ('xnxxxun', 'XNXX Xun', None),
+              ('idolcomplexxun', 'Idol Complex Xun', 'https://www.idolcomplex.com'),
+              ('sankakucomplexxun', 'Sankaku Complex Xun', 'https://www.sankakucomplex.com'),
+          ):
+              pkg = f'eu.kanade.tachiyomi.animeextension.all.{module}'
+              item = index[pkg]
+              apk = pathlib.Path('repo/apk') / item['apk']
+              output = subprocess.check_output([str(apksigner), 'verify', '--print-certs', str(apk)], text=True)
+              match = re.search(r'(?m)^(?:V[0-9]+ )?Signer[^\n]*certificate SHA-256 digest:\s*([0-9A-Fa-f:]+)', output)
+              assert match and match.group(1).replace(':', '').lower() == expected, f'{label}: unexpected signer'
+              if base_url is not None:
+                  assert item['name'] == f'Aniyomi: {label}' and item['code'] == 1 and item['nsfw'] == 1
+                  sources = item['sources']
+                  assert len(sources) == 1 and sources[0]['name'] == label and sources[0]['baseUrl'] == base_url
+                  icon = (pathlib.Path('repo/icon') / f'{pkg}.png').read_bytes()
+                  assert icon.startswith(bytes.fromhex('89504e470d0a1a0a'))
+                  with zipfile.ZipFile(apk) as archive:
+                      assert any(archive.read(path) == icon for path in archive.namelist() if path.endswith('.png'))
+              print(f'{label}: verified signer and published index entry')
 
       - name: Publish repo branch
         env:
