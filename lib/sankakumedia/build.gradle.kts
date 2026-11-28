@@ -1,8 +1,10 @@
+import com.android.build.api.dsl.LibraryExtension
+
 plugins {
     alias(kei.plugins.library)
 }
 
-android {
+extensions.configure<LibraryExtension> {
     sourceSets.named("test") {
         kotlin.directories.clear()
         kotlin.directories.add("test")

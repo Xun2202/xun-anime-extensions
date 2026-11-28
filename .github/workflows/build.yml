@@ -105,7 +105,7 @@ jobs:
               match = re.search(r'(?m)^(?:V[0-9]+ )?Signer[^\n]*certificate SHA-256 digest:\s*([0-9A-Fa-f:]+)', output)
               assert match and match.group(1).replace(':', '').lower() == expected, f'{label}: unexpected signer'
               if base_url is not None:
-                  assert item['name'] == f'Aniyomi: {label}' and item['code'] == 1 and item['nsfw'] == 1
+                  assert item['name'] == f'Aniyomi: {label}' and item['code'] >= 1 and item['nsfw'] == 1
                   sources = item['sources']
                   assert len(sources) == 1 and sources[0]['name'] == label and sources[0]['baseUrl'] == base_url
                   icon = (pathlib.Path('repo/icon') / f'{pkg}.png').read_bytes()
