@@ -1,10 +1,5 @@
 package aniyomi.lib.sankakumedia
 
-import android.content.ActivityNotFoundException
-import android.content.Intent
-import android.widget.Toast
-import androidx.preference.ListPreference
-import androidx.preference.Preference
 import androidx.preference.PreferenceScreen
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilter
@@ -17,6 +12,7 @@ import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.network.await
 import keiyoushi.network.rateLimit
 import keiyoushi.utils.AnimeHttpLegacySource
+import keiyoushi.utils.addListPreference
 import keiyoushi.utils.getPreferencesLazy
 import okhttp3.CookieJar
 import okhttp3.Headers
@@ -162,34 +158,13 @@ abstract class SankakuMediaSource(
     )
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
-        screen.addPreference(
-            ListPreference(screen.context).apply {
-                key = PREF_MEDIA
-                title = "默认浏览内容"
-                entries = MediaType.entries.map { it.label }.toTypedArray()
-                entryValues = MediaType.entries.map { it.name }.toTypedArray()
-                setDefaultValue(MediaType.ALL.name)
-                summaryProvider = ListPreference.SimpleSummaryProvider.getInstance()
-            },
-        )
-        screen.addPreference(
-            Preference(screen.context).apply {
-                title = "在 WebView 登录 $name"
-                summary = "登录后返回即可使用「只看我的收藏」和账号可访问的原文件"
-                setOnPreferenceClickListener {
-                    val intent =
-                        Intent()
-                            .setClassName(context.packageName, "eu.kanade.tachiyomi.ui.webview.WebViewActivity")
-                            .putExtra("url_key", baseUrl)
-                            .putExtra("title_key", name)
-                    try {
-                        context.startActivity(intent)
-                    } catch (_: ActivityNotFoundException) {
-                        Toast.makeText(context, SankakuApi.LOGIN_HINT, Toast.LENGTH_LONG).show()
-                    }
-                    true
-                }
-            },
+        screen.addListPreference(
+            key = PREF_MEDIA,
+            default = MediaType.ALL.name,
+            title = "默认浏览内容",
+            summary = "应用于热门和最新",
+            entries = MediaType.entries.map { it.label },
+            entryValues = MediaType.entries.map { it.name },
         )
     }
 
