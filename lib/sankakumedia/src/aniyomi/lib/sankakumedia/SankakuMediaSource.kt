@@ -1,5 +1,8 @@
 package aniyomi.lib.sankakumedia
 
+import android.os.Handler
+import android.os.Looper
+import android.widget.Toast
 import androidx.preference.PreferenceScreen
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilter
@@ -13,6 +16,7 @@ import eu.kanade.tachiyomi.network.await
 import keiyoushi.network.rateLimit
 import keiyoushi.utils.AnimeHttpLegacySource
 import keiyoushi.utils.addListPreference
+import keiyoushi.utils.applicationContext
 import keiyoushi.utils.getPreferencesLazy
 import okhttp3.CookieJar
 import okhttp3.Headers
@@ -34,6 +38,7 @@ abstract class SankakuMediaSource(
     final override val lang = "all"
     final override val supportsLatest = true
     final override val supportsRelatedAnimes = true
+    final override val disableRelatedAnimesBySearch = true
 
     private val preferences by getPreferencesLazy()
     private val api by lazy {
@@ -60,16 +65,16 @@ abstract class SankakuMediaSource(
             loginClientId = loginClientId,
             execute = { http, request ->
                 val withUserAgent = request.newBuilder().header("User-Agent", headers["User-Agent"] ?: "Aniyomi").build()
-                http.newCall(withUserAgent).await().use { SankakuApi.ApiResponse(it.code, it.body.string()) }
+                http.newCall(withUserAgent).await().use { SankakuApi.ApiResponse(it.code, it.body.string(), it.headers) }
             },
         )
     }
     private val cursors = SankakuCursors()
 
     override suspend fun getPopularAnime(page: Int): AnimesPage =
-        browse(page, Library.POSTS, Feed.EXPLORE, defaultMedia(), sort = "order:date")
+        browse(page, Library.POSTS, Feed.EXPLORE, defaultMedia(), sort = "order:date", primary = true)
 
-    override suspend fun getLatestUpdates(page: Int): AnimesPage = browse(page, Library.POSTS, Feed.FOR_YOU, defaultMedia())
+    override suspend fun getLatestUpdates(page: Int): AnimesPage = browse(page, Library.POSTS, Feed.FOR_YOU, defaultMedia(), primary = true)
 
     override suspend fun getSearchAnime(
         page: Int,
@@ -115,6 +120,7 @@ abstract class SankakuMediaSource(
         rating: String? = null,
         date: String? = null,
         minimum: Long? = null,
+        primary: Boolean = false,
     ): AnimesPage {
         if (library == Library.COLLECTIONS && date != null) throw IOException("发布日期筛选适用于帖子和图集")
         if (library != Library.POSTS && feed.postsOnly) throw IOException("For You 和关注的内容适用于帖子")
@@ -132,35 +138,38 @@ abstract class SankakuMediaSource(
                 date.takeIf { library == Library.POSTS },
             )
         val bookDates = date?.split("..")?.let { it.first()..it.last() }
-        val key = "$library/$feed/$date/$minimum/${api.hasWebsiteSession()}/$tags"
-        var position = cursors.get(key, page) ?: return AnimesPage(emptyList(), false)
-        repeat(SEARCH_PAGES_PER_REQUEST) {
-            val result =
-                when (library) {
-                    Library.POSTS -> {
-                        api.list(tags, position, feed).map {
-                            if (media == MediaType.ALL || it.type == media) ScoredAnime(it.toAnime(), it.score) else null
+        val kind = if (primary) "feed" else "search"
+        val key = "$kind/$library/$feed/$date/$minimum/${api.hasWebsiteSession()}/$tags"
+        val listing =
+            cursors.load(key, page) { position ->
+                val result =
+                    when (library) {
+                        Library.POSTS -> {
+                            api.list(tags, position, feed).map {
+                                if (media == MediaType.ALL || it.type == media) ScoredAnime(it.toAnime(), it.score) else null
+                            }
+                        }
+                        Library.BOOKS -> {
+                            api.listBooks(tags, position).map {
+                                val dateMatches = bookDates == null || it.publishedDate?.let { published -> published in bookDates } == true
+                                if (dateMatches) ScoredAnime(it.toAnime(), it.score) else null
+                            }
+                        }
+                        Library.COLLECTIONS -> {
+                            api.listCollections(tags, position).map { ScoredAnime(it.toAnime(), it.score) }
                         }
                     }
-                    Library.BOOKS -> {
-                        api.listBooks(tags, position).map {
-                            val dateMatches = bookDates == null || it.publishedDate?.let { published -> published in bookDates } == true
-                            if (dateMatches) ScoredAnime(it.toAnime(), it.score) else null
-                        }
-                    }
-                    Library.COLLECTIONS -> {
-                        api.listCollections(tags, position).map { ScoredAnime(it.toAnime(), it.score) }
-                    }
-                }
-            val cards = result.items.filter { minimum == null || (it.score != null && it.score >= minimum) }.map(ScoredAnime::anime)
-            val next = result.next
-            if (cards.isNotEmpty() || next == null) {
-                cursors.update(key, page, next)
-                return AnimesPage(cards, next != null)
+                val cards = result.items.filter { minimum == null || (it.score != null && it.score >= minimum) }.map(ScoredAnime::anime)
+                SankakuApi.Listing(cards, result.next, result.reachedLimit)
             }
-            position = next
+        listing.reachedLimit?.let { limit ->
+            val subject = if (library == Library.BOOKS) "图集" else "帖子"
+            val hint = if (api.hasWebsiteSession()) "请在网页查看账号权限。" else "可在来源设置中登录后刷新。"
+            Handler(Looper.getMainLooper()).post {
+                Toast.makeText(applicationContext, "$name 当前${subject}浏览上限为 $limit。$hint", Toast.LENGTH_LONG).show()
+            }
         }
-        throw IOException("已查看 $SEARCH_PAGES_PER_REQUEST 页，暂未找到符合筛选的结果。可以调整日期、评分或排序。")
+        return AnimesPage(listing.items, listing.next != null)
     }
 
     private data class ScoredAnime(
@@ -169,7 +178,7 @@ abstract class SankakuMediaSource(
     )
 
     private fun <T> SankakuApi.Listing<T>.map(transform: (T) -> ScoredAnime?): SankakuApi.Listing<ScoredAnime> =
-        SankakuApi.Listing(items.mapNotNull(transform), next)
+        SankakuApi.Listing(items.mapNotNull(transform), next, reachedLimit)
 
     override suspend fun getAnimeDetails(anime: SAnime): SAnime = when {
         anime.url.startsWith("/books/") -> {
@@ -224,10 +233,42 @@ abstract class SankakuMediaSource(
     }
 
     override suspend fun fetchRelatedAnimeList(anime: SAnime): List<SAnime> = when {
+        anime.url.startsWith("/posts/") -> {
+            val tags =
+                anime.genre
+                    .orEmpty()
+                    .split(", ")
+                    .drop(1)
+            api.related(anime.url, tags).map { it.toAnime() }
+        }
+        anime.url.startsWith("/books/") -> {
+            val related = api.related(anime.url, emptyList())
+            if (related.isNotEmpty()) {
+                related.map { it.toAnime() }
+            } else {
+                val pages = api.book(itemId("/books/", anime.url)).pages
+                val own = pages.map { it.post.id }.toSet()
+                pages
+                    .firstOrNull()
+                    ?.post
+                    ?.let { cover ->
+                        api.related(cover.path, cover.tags).filterNot { it.id in own }.map { it.toAnime() }
+                    }.orEmpty()
+            }
+        }
         anime.url.startsWith("/collections/") -> {
             val collection = api.collection(itemId("/collections/", anime.url))
-            collection.bookIds.map { id -> group("/books/$id", "图集 #$id", "图集", collection.previews[id], null) } +
-                collection.seriesIds.map { id -> group("/series/$id", "图集系列 #$id", "图集系列", collection.previews[id], null) }
+            val groups =
+                collection.bookIds.map { id -> group("/books/$id", "图集 #$id", "图集", collection.previews[id], null) } +
+                    collection.seriesIds.map { id -> group("/series/$id", "图集系列 #$id", "图集系列", collection.previews[id], null) }
+            groups.ifEmpty {
+                collection.postIds
+                    .firstOrNull()
+                    ?.let { id ->
+                        val own = collection.postIds.toSet()
+                        api.related("/posts/$id", emptyList()).filterNot { it.id in own }.map { it.toAnime() }
+                    }.orEmpty()
+            }
         }
         anime.url.startsWith("/series/") -> {
             api.series(itemId("/series/", anime.url)).objects("pools").mapNotNull { pool ->
@@ -467,7 +508,6 @@ abstract class SankakuMediaSource(
     private class ScoreFilter : AnimeFilter.Text("最低评分")
 
     companion object {
-        private const val SEARCH_PAGES_PER_REQUEST = 5
         private const val PREF_MEDIA = "sankaku_default_media"
     }
 }

@@ -1,6 +1,8 @@
 package aniyomi.lib.sankakumedia
 
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import okhttp3.Cookie
 import okhttp3.CookieJar
@@ -68,9 +70,10 @@ class SankakuMediaTest {
             calls += limit
             val end = start + limit
             // The first visible post is beyond five normal pages.
-            val rows = listOf(175, 235).filter { it in start until end }.joinToString(",") {
-                """{"id":"post$it","file_type":"image/jpeg"}"""
-            }
+            val rows =
+                listOf(175, 235).filter { it in start until end }.joinToString(",") {
+                    """{"id":"post$it","file_type":"image/jpeg"}"""
+                }
             json("""{"data":[$rows],"meta":{"next":"cursor-$end"}}""")
         }
         val cursors = SankakuCursors()
@@ -324,6 +327,254 @@ class SankakuMediaTest {
                 .map { it.value }
                 .toSet(),
         )
+    }
+
+    @Test
+    fun relatedPostsDoNotDisplaceTheActiveFeedAndUseTypedNames() = runBlocking {
+        val server = Fixture()
+        val cursors = SankakuCursors()
+        var recommendations = 0
+        server.respond = { request ->
+            val tags = request.url.queryParameter("tags")
+            when {
+                tags?.startsWith("recommended_for_post:") == true -> {
+                    recommendations++
+                    assertEquals("recommendation-context-v2", request.header("X-Sankaku-Capabilities"))
+                    json(
+                        """{"data":[{"id":"A","file_type":"image/png"},
+                        {"id":"Z","file_type":"image/jpeg","tags":[{"type":1,"name":"sketch_artist"},
+                        {"type":3,"name_en":"the_book"},{"type":4,"tagName":"book_hero"}]},
+                        {"id":"Z","file_type":"image/jpeg"}]}""",
+                    )
+                }
+                request.url.queryParameter("page") == "1" -> {
+                    assertEquals("true", request.url.queryParameter("is_recommendation"))
+                    assertEquals("40", request.url.queryParameter("limit"))
+                    json("""{"data":[{"id":"A","file_type":"video/mp4","title":"Real title"}],"meta":{"next":"more"}}""")
+                }
+                else -> {
+                    assertEquals("more", request.url.queryParameter("next"))
+                    json("""{"data":[{"id":"A","file_type":"video/mp4"},{"id":"B","file_type":"image/gif","tag_names":["red_flower"]}]}""")
+                }
+            }
+        }
+        val first = cursors.load("feed/recommended", 1) { server.api.list("", it, Feed.FOR_YOU) }
+        assertEquals("Real title", first.items.single().title)
+        repeat(15) { i ->
+            val related = server.api.related("/posts/A", emptyList())
+            assertEquals("book hero · the book · sketch artist · 图片 #Z", related.single().title)
+            cursors.update("search/$i", 1, SitePage(2, "search-$i"))
+        }
+        assertEquals(15, recommendations)
+        val next = cursors.load("feed/recommended", 2) { server.api.list("", it, Feed.FOR_YOU) }
+        assertEquals("red flower · GIF #B", next.items.single().title)
+        assertNull(next.next)
+    }
+
+    @Test
+    fun recommendationFallbackOnlyUsesOneRealTagAndFiltersSelf() = runBlocking {
+        val server = Fixture()
+        val calls = mutableListOf<String?>()
+        server.respond = { request ->
+            calls += request.url.queryParameter("tags")
+            if (calls.size == 1) {
+                json("""{"data":[{"id":"A","file_type":"image/png"}]}""")
+            } else {
+                json("""{"data":[{"id":"B","file_type":"video/mp4","author":{"name":"artist"},"is_anonymous":true}]}""")
+            }
+        }
+        val related = server.api.related("/posts/A", listOf("fav:private", "artist_tag", "other"))
+        assertEquals(listOf("recommended_for_post:A", "artist_tag"), calls)
+        assertEquals("视频 #B", related.single().title)
+    }
+
+    @Test
+    fun recommendationLimitAndRepeatedCursorsEndCleanly() = runBlocking {
+        val server = Fixture()
+        var limit = "3"
+        server.respond = { request ->
+            val page = request.url.queryParameter("page")
+            val next = if (page == "2") "b" else "a"
+            SankakuApi.ApiResponse(
+                200,
+                """{"data":[{"id":"p${page}a","file_type":"image/jpeg"},{"id":"p${page}b","file_type":"video/mp4"}],
+                "meta":{"next":"$next"}}""",
+                okhttp3.Headers
+                    .Builder()
+                    .add("browsing-limit-post", limit)
+                    .build(),
+            )
+        }
+        val first = server.api.list("", SitePage())
+        val last = server.api.list("", first.next!!)
+        assertEquals(1, last.items.size)
+        assertEquals(3, last.reachedLimit)
+        assertNull(last.next)
+
+        limit = "Infinity"
+        var position = SitePage()
+        repeat(2) { position = server.api.list("", position).next!! }
+        val cycle = server.api.list("", position)
+        assertNull(cycle.next)
+        assertNull(cycle.reachedLimit)
+    }
+
+    @Test
+    fun retriesResumeAfterSparseWindowsWithoutDiscardingOtherFeeds() = runBlocking {
+        val cursors = SankakuCursors()
+        val server = Fixture()
+        var calls = 0
+        server.respond = { request ->
+            calls++
+            val page = request.url.queryParameter("page")!!.toInt()
+            if (page == 6 && calls == 6) {
+                SankakuApi.ApiResponse(503, "{}")
+            } else if (page == 6) {
+                assertEquals("n5", request.url.queryParameter("next"))
+                json("""{"data":[{"id":"result","file_type":"video/mp4"}]}""")
+            } else {
+                json("""{"data":[],"meta":{"next":"n$page"}}""")
+            }
+        }
+
+        suspend fun load() = cursors.load("feed/latest", 1) { server.api.list("", it, Feed.FOR_YOU) }
+        assertTrue(runCatching { load() }.exceptionOrNull() is IOException)
+        assertEquals("result", load().items.single().id)
+        assertEquals(7, calls)
+        assertEquals(SitePage(), cursors.get("feed/latest", 1))
+    }
+
+    @Test
+    fun failedOrCancelledLoginCannotReplaceAWebViewLogin() = runBlocking {
+        val server = Fixture()
+        var calls = 0
+        server.respond = { request ->
+            calls++
+            if (calls == 1) {
+                assertEquals("application/json, text/plain, */*", request.header("Accept"))
+                assertNull(request.header("Api-Version"))
+                json("""{"success":true,"data":{"access_token":"first_ticket"}}""")
+            } else {
+                assertEquals("non-premium", request.header("Client-Type"))
+                assertEquals("en", request.url.queryParameter("lang"))
+                server.store.set(server.site, "accessToken", "web_session")
+                json("""{"success":true,"data":{"access_token":"late","refresh_token":"late2","current_user":{"name":"other"}}}""")
+            }
+        }
+        assertTrue(runCatching { server.api.signIn("user", "fixture") }.exceptionOrNull() is SankakuApi.LoginFailure)
+        assertEquals(
+            "web_session",
+            server.store
+                .loadForRequest(server.site)
+                .single()
+                .value,
+        )
+        server.respond = { SankakuApi.ApiResponse(403, """{"error":"sensitive_reason"}""") }
+        val message = runCatching { server.api.signIn("user", "fixture") }.exceptionOrNull()?.message.orEmpty()
+        assertTrue(message.contains("账号验证") && message.contains("403") && !message.contains("sensitive_reason"))
+        assertEquals(
+            "web_session",
+            server.store
+                .loadForRequest(server.site)
+                .single()
+                .value,
+        )
+    }
+
+    @Test
+    fun nestedLoginWithSeparateProfileAndNoRefreshToken() = runBlocking {
+        val server = Fixture()
+        server.respond = { request ->
+            when (request.url.encodedPath) {
+                "/auth/token" -> {
+                    json("""{"data":{"access_token":"ticket"}}""")
+                }
+                "/sso/token-exchange" -> {
+                    json("""{"data":{"access_token":"session"}}""")
+                }
+                "/users/me" -> {
+                    assertEquals("Bearer session", request.header("Authorization"))
+                    json("""{"data":{"name":"profile_name"}}""")
+                }
+                else -> {
+                    error("Unexpected request")
+                }
+            }
+        }
+        assertEquals("profile_name", server.api.signIn("user", "fixture"))
+        assertEquals(
+            "session",
+            server.store
+                .loadForRequest(server.site)
+                .single()
+                .value,
+        )
+    }
+
+    @Test
+    fun longSignedInFeedSurvivesCancellationAndOtherSearches() = runBlocking {
+        val server = Fixture()
+        server.store.set(server.site, "accessToken", "mock_user")
+        val cursors = SankakuCursors()
+        server.respond = { request ->
+            assertEquals("Bearer mock_user", request.header("Authorization"))
+            val page = request.url.queryParameter("page")!!.toInt()
+            assertEquals(if (page == 1) null else "next${page - 1}", request.url.queryParameter("next"))
+            val entries = (1..5).joinToString(",") { """{"id":"p${page}_$it","file_type":"image/png"}""" }
+            SankakuApi.ApiResponse(
+                200,
+                """{"data":[$entries],"meta":{"next":"next$page"}}""",
+                okhttp3.Headers
+                    .Builder()
+                    .add("browsing-limit-post", "Infinity")
+                    .build(),
+            )
+        }
+        var count = 0
+        repeat(80) { i ->
+            val result = cursors.load("feed/latest", i + 1) { server.api.list("", it, Feed.FOR_YOU) }
+            count += result.items.size
+            cursors.update("search/$i", 1, SitePage(2, "other"))
+            assertNull(result.reachedLimit)
+        }
+        assertEquals(400, count)
+        val job =
+            launch {
+                cursors.load("feed/latest", 81) {
+                    val response = server.api.list("", it, Feed.FOR_YOU)
+                    cancel()
+                    response
+                }
+            }
+        job.join()
+        assertTrue(job.isCancelled)
+        assertNull(cursors.get("feed/latest", 82))
+        assertEquals("next80", cursors.get("feed/latest", 81)?.cursor)
+        assertEquals(405, cursors.load("feed/latest", 81) { server.api.list("", it, Feed.FOR_YOU) }.next?.count)
+    }
+
+    @Test
+    fun longRateLimitDoesNotHammerTheServerOrAdvanceThePage() = runBlocking {
+        val server = Fixture()
+        var calls = 0
+        server.respond = {
+            calls++
+            SankakuApi.ApiResponse(
+                429,
+                "{}",
+                okhttp3.Headers
+                    .Builder()
+                    .add("Retry-After", "60")
+                    .build(),
+            )
+        }
+        val cursors = SankakuCursors()
+        cursors.update("feed/latest", 1, SitePage(2, "here"))
+        val result = runCatching { cursors.load("feed/latest", 2) { server.api.list("", it, Feed.FOR_YOU) } }
+        assertTrue(result.exceptionOrNull() is IOException)
+        assertEquals(1, calls)
+        assertEquals("here", cursors.get("feed/latest", 2)?.cursor)
+        assertNull(cursors.get("feed/latest", 3))
     }
 
     private class Fixture(

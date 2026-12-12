@@ -1,5 +1,8 @@
 package aniyomi.lib.sankakumedia
 
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
@@ -12,6 +15,7 @@ import kotlinx.serialization.json.put
 import okhttp3.CacheControl
 import okhttp3.Cookie
 import okhttp3.CookieJar
+import okhttp3.Headers
 import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -35,11 +39,13 @@ internal class SankakuApi(
     data class ApiResponse(
         val code: Int,
         val body: String,
+        val headers: Headers = Headers.Builder().build(),
     )
 
     data class Listing<T>(
         val items: List<T>,
         val next: SitePage?,
+        val reachedLimit: Int? = null,
     )
 
     data class Media(
@@ -70,30 +76,60 @@ internal class SankakuApi(
                 put("mfaParams", buildJsonObject {})
             }.toString().toRequestBody(JSON_TYPE)
         val authUrl = origin.newBuilder().addPathSegments("auth/token").build()
-        val identity = execute(client, request(authUrl, null).post(passwordBody).build()).loginResult()
-        val ticket = identity.text("access_token")?.takeIf(TOKEN::matches) ?: throw LoginFailure(LOGIN_VIA_WEB)
+        // The identity service and the catalogue speak different protocols. Do not
+        // attach API version headers, site tokens, or existing session cookies here.
+        val identityRequest =
+            Request
+                .Builder()
+                .url(authUrl)
+                .header("Platform", "web-app")
+                .header("Accept", "application/json, text/plain, */*")
+                .header("Origin", site.toString().removeSuffix("/"))
+                .header("Referer", site.toString())
+                .post(passwordBody)
+                .build()
+        val before = session()
+        val identity = execute(client, identityRequest).loginResult("账号验证")
+        val ticket =
+            identity.text("access_token")?.takeIf(TOKEN::matches)
+                ?: throw LoginFailure("账号验证未完成，请在内置网页完成额外验证。")
         val exchangeBody =
             buildJsonObject {
                 put("access_token", ticket)
                 put("client_id", clientId)
                 put("url", site.toString().removeSuffix("/"))
             }.toString().toRequestBody(JSON_TYPE)
-        val exchange = execute(client, request(url("sso", "token-exchange"), null).post(exchangeBody).build()).loginResult()
+        val exchangeUrl = url("sso", "token-exchange").newBuilder().addQueryParameter("lang", "en").build()
+        val exchange = execute(client, request(exchangeUrl, null).post(exchangeBody).build()).loginResult("站点授权")
         val access = exchange.text("access_token")?.takeIf(TOKEN::matches) ?: throw LoginFailure(LOGIN_VIA_WEB)
-        val refresh = exchange.text("refresh_token")?.takeIf(TOKEN::matches) ?: throw LoginFailure(LOGIN_VIA_WEB)
-        val username = exchange.obj("current_user")?.text("name") ?: throw LoginFailure(LOGIN_VIA_WEB)
+        val refresh = exchange.text("refresh_token")?.takeIf(TOKEN::matches)
+        val username =
+            exchange.obj("current_user")?.text("name") ?: run {
+                val profile = execute(client, request(url("users", "me"), access).build()).loginResult("账号确认")
+                profile.text("name") ?: throw LoginFailure(LOGIN_VIA_WEB)
+            }
+        currentCoroutineContext().ensureActive()
+        if (session() != before) throw LoginFailure("网页登录状态已更新，请返回来源刷新。")
         saveSession(access, refresh, exchange.long("access_token_ttl") ?: 3600L, exchange.long("refresh_token_ttl") ?: 604800L)
+        if (session().access != access) throw LoginFailure("无法保存站点会话，请使用内置网页登录。")
         username
     }
 
-    private fun ApiResponse.loginResult(): JsonObject {
+    private fun ApiResponse.loginResult(stage: String): JsonObject {
         if (code == 429) throw LoginFailure("登录请求较频繁，请稍后再试。")
-        if (code !in 200..299) throw LoginFailure(LOGIN_VIA_WEB)
-        return try {
-            (json() as? JsonObject)?.takeIf { it.text("success") == "true" } ?: throw LoginFailure(LOGIN_VIA_WEB)
-        } catch (_: IOException) {
-            throw LoginFailure(LOGIN_VIA_WEB)
+        val result = runCatching { Json.parseToJsonElement(body) as? JsonObject }.getOrNull()
+        val data = result?.obj("data") ?: result
+        if (code !in 200..299 || data == null || result?.text("success") == "false" || data.text("success") == "false") {
+            val reason =
+                when {
+                    code == 403 -> "站点需要网页验证"
+                    code == 401 || code == 404 -> "请确认账号和密码，或完成额外验证"
+                    code >= 500 -> "站点暂时不可用"
+                    else -> "请在网页确认登录要求"
+                }
+            throw LoginFailure("$stage 未完成（HTTP $code）。$reason，可切换到内置网页。")
         }
+        return data
     }
 
     class LoginFailure(
@@ -114,14 +150,19 @@ internal class SankakuApi(
     ): Listing<SankakuPost> {
         // A run of hidden posts can produce several empty keyset pages. Widen only the
         // next post request, using the site's cursor so the original ordering is preserved.
-        val limit = if (page.afterEmptyPage) SPARSE_POST_LIMIT else PAGE_SIZE
+        val limit =
+            when {
+                feed == Feed.FOR_YOU -> 40 // The recommendation cursor depends on a consistent page size.
+                page.afterEmptyPage -> SPARSE_POST_LIMIT
+                else -> PAGE_SIZE
+            }
         val url =
             browseUrl(url("v2", "posts", "keyset"), page, tags, limit)
                 .apply {
                     if (feed == Feed.FOR_YOU) addQueryParameter("is_recommendation", "true")
                     if (feed == Feed.FOLLOWING) addQueryParameter("is_following", "true")
                 }.build()
-        return parseListing(get(url, requireLogin = feed.needsAccount), page, SankakuPost::parse)
+        return fetchListing(url, page, "post", feed.needsAccount, SankakuPost::parse)
     }
 
     suspend fun listBooks(
@@ -129,7 +170,7 @@ internal class SankakuApi(
         page: SitePage,
     ): Listing<SankakuBook> {
         val url = browseUrl(url("pools", "keyset"), page, tags).addQueryParameter("exceptStatuses[]", "deleted").build()
-        return parseListing(get(url), page, SankakuBook::parse)
+        return fetchListing(url, page, "book", false, SankakuBook::parse)
     }
 
     suspend fun listCollections(
@@ -160,15 +201,70 @@ internal class SankakuApi(
             page.cursor?.let { addQueryParameter("next", it) }
         }
 
-    private fun <T> parseListing(
-        body: JsonObject,
+    private suspend fun <T> fetchListing(
+        url: HttpUrl,
         page: SitePage,
+        kind: String,
+        requireLogin: Boolean,
         parse: (JsonObject) -> T?,
     ): Listing<T> {
+        val response = response(url, requireLogin)
+        val body = response.json() as? JsonObject ?: throw IOException("网站没有返回列表")
         val rows = body["data"] as? JsonArray ?: throw IOException("网站没有返回列表")
-        val items = rows.filterIsInstance<JsonObject>().distinctBy { it.text("id") }.mapNotNull(parse)
-        val cursor = body.obj("meta")?.text("next")?.takeIf { it.length <= 512 && it != page.cursor }
-        return Listing(items, cursor?.let { SitePage(page.number + 1, it, afterEmptyPage = rows.isEmpty()) })
+        val explicit =
+            url
+                .queryParameter("tags")
+                .orEmpty()
+                .split(' ')
+                .any { it == "rating:e" || it == "rating:explicit" }
+        val header = "browsing-limit-$kind"
+        val raw = ((if (explicit) response.headers["$header-explicit"] else null) ?: response.headers[header])?.trim()
+        val limit = if (raw.equals("Infinity", ignoreCase = true)) null else raw?.toIntOrNull()?.takeIf { it >= 0 } ?: page.limit
+        val remaining = limit?.let { (it - page.count).coerceAtLeast(0) } ?: Int.MAX_VALUE
+        val ids = mutableListOf<String>()
+        val items =
+            rows.filterIsInstance<JsonObject>().distinctBy { it.text("id") }.mapNotNull { item ->
+                val id = item.text("id") ?: return@mapNotNull null
+                if (id in page.recent || ids.size >= remaining) return@mapNotNull null
+                parse(item)?.also { ids.add(id) }
+            }
+        val count = page.count + ids.size
+        val reached = limit?.takeIf { count >= it }
+        val cursor =
+            body.obj("meta")?.text("next")?.takeIf {
+                reached == null && it.length <= 512 && it != page.cursor && it !in page.previous
+            }
+        val next =
+            cursor?.let {
+                SitePage(
+                    number = page.number + 1,
+                    cursor = it,
+                    afterEmptyPage = rows.isEmpty(),
+                    count = count,
+                    limit = limit,
+                    previous = (page.previous + listOfNotNull(page.cursor)).takeLast(6),
+                    recent = (page.recent + ids).takeLast(150),
+                )
+            }
+        return Listing(items, next, reached)
+    }
+
+    /** Detail recommendations must never mutate the browsing or search cursors. */
+    suspend fun related(
+        path: String,
+        tags: List<String>,
+    ): List<SankakuPost> {
+        val book = path.startsWith("/books/")
+        val id = itemId(if (book) "/books/" else "/posts/", path)
+        val query = if (book) "recommended_for_book:$id" else "recommended_for_post:$id"
+
+        fun Listing<SankakuPost>.others() = items.filter { it.path != path }
+        val results = list(query, SitePage()).others()
+        if (results.isNotEmpty()) return results
+        val tag =
+            tags.firstOrNull { it.length in 2..96 && !it.startsWith('-') && it.none { c -> c.isWhitespace() || c == ':' } }
+                ?: return emptyList()
+        return list(tag, SitePage()).others()
     }
 
     suspend fun book(id: String): SankakuBook {
@@ -232,15 +328,41 @@ internal class SankakuApi(
         url: HttpUrl,
         requireLogin: Boolean = false,
         data: RequestBody? = null,
-    ): JsonElement {
-        suspend fun call(token: String?): ApiResponse = execute(client, request(url, token).apply { data?.let { post(it) } }.build())
+    ): JsonElement = response(url, requireLogin, data).json()
+
+    private suspend fun response(
+        url: HttpUrl,
+        requireLogin: Boolean = false,
+        data: RequestBody? = null,
+    ): ApiResponse {
+        suspend fun call(token: String?): ApiResponse {
+            val req = request(url, token).apply { data?.let { post(it) } }.build()
+            if (data != null || !url.encodedPath.endsWith("/keyset")) return execute(client, req)
+            val result =
+                try {
+                    execute(client, req)
+                } catch (error: IOException) {
+                    if (error is javax.net.ssl.SSLException) throw error
+                    delay(800)
+                    return execute(client, req)
+                }
+            // Only retry a safe page request, once. Leave long rate-limit waits to the user.
+            val retry = result.headers["Retry-After"]
+            val seconds = retry?.toLongOrNull()
+            if (retry != null && (seconds == null || seconds !in 0..3)) return result
+            if (result.code in listOf(502, 503, 504) || (result.code == 429 && seconds != null)) {
+                delay((seconds ?: 1).coerceAtLeast(1) * 1000L)
+                return execute(client, req)
+            }
+            return result
+        }
         val token = access()
         if (requireLogin && token == null) throw IOException(LOGIN_HINT)
         val first = call(token)
-        if (first.code != 401 || token == null) return first.json()
+        if (first.code != 401 || token == null) return first
         val refreshed = access(rejected = token)
         if (requireLogin && refreshed == null) throw IOException(LOGIN_HINT)
-        return call(refreshed).json()
+        return call(refreshed)
     }
 
     private suspend fun access(rejected: String? = null): String? = refreshLock.withLock {
@@ -316,7 +438,13 @@ internal class SankakuApi(
         .header("Api-Version", "2")
         .header("Enable-New-Tag-Type", "true")
         .header("Platform", "web-app")
-        .header(
+        .header("Client-Type", "non-premium")
+        .header("Expiration-Policy", "reduced")
+        .apply {
+            if (url.queryParameter("is_recommendation") == "true" || url.queryParameter("tags")?.startsWith("recommended_for_") == true) {
+                header("X-Sankaku-Capabilities", "recommendation-context-v2")
+            }
+        }.header(
             "Origin",
             site
                 .newBuilder()

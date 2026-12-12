@@ -2,6 +2,7 @@ package aniyomi.lib.sankakumedia
 
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 internal enum class MediaType(
@@ -34,6 +35,12 @@ internal data class SankakuPost(
     companion object {
         fun idFromPath(path: String): String = itemId("/posts/", path)
 
+        private fun usefulTag(name: String): Boolean {
+            val tag = name.lowercase().replace(' ', '_')
+            return tag.isNotBlank() && tag != "null" && !tag.endsWith("_request") &&
+                !tag.startsWith("unknown_") && tag !in setOf("original", "anonymous", "highres", "absurdres", "tagme")
+        }
+
         fun parse(data: JsonObject): SankakuPost? {
             val id = data.text("id")?.takeIf(ENTRY_ID::matches) ?: return null
             if (!data.visible()) return null
@@ -47,11 +54,33 @@ internal data class SankakuPost(
                 }
             val tags = (data["tags"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
 
-            fun tagName(tag: JsonObject) = tag.text("name_en") ?: tag.text("name") ?: tag.text("name_ja")
-            val names = tags.mapNotNull(::tagName).distinct()
-            val artist = tags.firstOrNull { it.long("type") == 1L }?.let(::tagName)
-            val subject = tags.firstNotNullOfOrNull { tag -> tagName(tag).takeIf { tag.long("type") == 4L } }
-            val title = data.text("title") ?: subject?.replace('_', ' ')?.let { "$it · #$id" } ?: "${type.label} #$id"
+            fun tagName(tag: JsonObject) = tag.text("tagName") ?: tag.text("name_en") ?: tag.text("name") ?: tag.text("name_ja")
+
+            fun label(kind: Long) = tags.firstNotNullOfOrNull { tag ->
+                if (tag.long("type") == kind) tagName(tag)?.takeIf(::usefulTag) else null
+            }
+            val artist = label(1)
+            val subject = label(4)
+            val work = label(3)
+            val names = (listOfNotNull(artist, subject, work) + tags.mapNotNull(::tagName)).distinct()
+            val general = data["tag_names"] as? JsonArray
+            val keywords = general.orEmpty().mapNotNull { (it as? JsonPrimitive)?.content }.filter(::usefulTag)
+            val uploader =
+                data
+                    .obj("author")
+                    ?.let { it.text("display_name") ?: it.text("name") }
+                    ?.takeUnless { data.text("is_anonymous") == "true" }
+            val description =
+                listOfNotNull(subject, work, artist)
+                    .ifEmpty {
+                        listOfNotNull(label(0)) + keywords.take(2)
+                    }.distinct()
+                    .take(3)
+                    .joinToString(" · ") { it.replace('_', ' ') }
+                    .ifBlank { uploader?.let { "投稿 · $it" }.orEmpty() }
+            val title =
+                data.text("title") ?: data.text("title_en") ?: data.text("title_ja")
+                    ?: listOf(description, "${type.label} #$id").filter(String::isNotBlank).joinToString(" · ")
             val timestamp = data.obj("created_at")?.long("s") ?: data.long("created_at") ?: 0
             return SankakuPost(
                 id,

@@ -8,6 +8,7 @@ import android.text.InputType
 import android.text.method.PasswordTransformationMethod
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.TextView
 import android.widget.Toast
 import androidx.preference.ListPreference
 import kotlinx.coroutines.CancellationException
@@ -36,7 +37,7 @@ internal object SankakuLogin {
         updateSummary()
         setOnPreferenceChangeListener { _, action ->
             when (action) {
-                "password" -> showLogin(context, source, api, ::updateSummary)
+                "password" -> showLogin(context, source, site, api, ::updateSummary)
                 "web" -> openWebsite(context, source, site)
             }
             false
@@ -46,6 +47,7 @@ internal object SankakuLogin {
     private fun showLogin(
         context: Context,
         source: String,
+        site: String,
         api: SankakuApi,
         onSuccess: () -> Unit,
     ) {
@@ -64,6 +66,7 @@ internal object SankakuLogin {
                 transformationMethod = PasswordTransformationMethod.getInstance()
                 isSaveEnabled = false
             }
+        val status = TextView(context)
         val form =
             LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
@@ -71,6 +74,7 @@ internal object SankakuLogin {
                 setPadding(inset, 0, inset, 0)
                 addView(username)
                 addView(password)
+                addView(status)
             }
         val scope = CoroutineScope(Dispatchers.Main)
         val dialog =
@@ -79,6 +83,7 @@ internal object SankakuLogin {
                 .setTitle("登录 $source")
                 .setView(form)
                 .setNegativeButton(android.R.string.cancel, null)
+                .setNeutralButton("网页登录") { _, _ -> openWebsite(context, source, site) }
                 .setPositiveButton("登录", null)
                 .create()
         dialog.setOnDismissListener {
@@ -95,6 +100,7 @@ internal object SankakuLogin {
                     return@setOnClickListener
                 }
                 password.text.clear()
+                status.text = "正在验证账号…"
                 submit.isEnabled = false
                 scope.launch {
                     try {
@@ -106,7 +112,7 @@ internal object SankakuLogin {
                         throw cancelled
                     } catch (failure: IOException) {
                         val message = (failure as? SankakuApi.LoginFailure)?.message ?: "连接网站失败，请稍后再试。"
-                        Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                        status.text = message
                     } finally {
                         submit.isEnabled = true
                     }

@@ -1,5 +1,7 @@
 package aniyomi.lib.sankakumedia
 
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -37,6 +39,10 @@ internal data class SitePage(
     val number: Int = 1,
     val cursor: String? = null,
     val afterEmptyPage: Boolean = false,
+    val count: Int = 0,
+    val limit: Int? = null,
+    val previous: List<String> = emptyList(),
+    val recent: List<String> = emptyList(),
 )
 
 internal fun catalogTags(
@@ -106,11 +112,36 @@ private val DATE = Regex("\\d{4}-\\d{2}-\\d{2}")
 internal class SankakuCursors {
     private val queries = LinkedHashMap<String, MutableMap<Int, SitePage>>(8, 0.75f, true)
 
+    // Keep active feeds independent of short-lived searches. Empty windows are
+    // checkpointed so an explicit retry never scans the same five pages forever.
+    suspend fun <T> load(
+        query: String,
+        page: Int,
+        fetch: suspend (SitePage) -> SankakuApi.Listing<T>,
+    ): SankakuApi.Listing<T> {
+        var position = get(query, page) ?: throw IOException("翻页位置已失效，请刷新列表。")
+        repeat(5) {
+            val result = fetch(position)
+            currentCoroutineContext().ensureActive()
+            val next = result.next
+            if (result.items.isNotEmpty() || next == null) {
+                update(query, page, next)
+                return result
+            }
+            position = next
+        }
+        synchronized(this) {
+            queries.getOrPut(query) { linkedMapOf() }[page] = position
+            trim()
+        }
+        throw IOException("这一段暂无符合条件的内容，点重试可从下一段继续。")
+    }
+
     @Synchronized
     fun get(
         query: String,
         page: Int,
-    ): SitePage? = if (page == 1) SitePage() else queries[query]?.get(page)
+    ): SitePage? = queries[query]?.get(page) ?: SitePage().takeIf { page == 1 }
 
     @Synchronized
     fun update(
@@ -122,7 +153,11 @@ internal class SankakuCursors {
         val cursors = queries.getOrPut(query) { linkedMapOf() }
         if (next == null) cursors.remove(page + 1) else cursors[page + 1] = next
         if (cursors.size > 64) cursors.remove(cursors.keys.first())
-        if (queries.size > 8) queries.remove(queries.keys.first())
+        trim()
+    }
+
+    private fun trim() {
+        if (queries.size > 10) queries.remove(queries.keys.firstOrNull { !it.startsWith("feed/") } ?: queries.keys.first())
     }
 }
 

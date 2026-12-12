@@ -1,7 +1,7 @@
 ext {
     extName = 'Sankaku Complex Xun'
     extClass = '.SankakuComplexXun'
-    extVersionCode = 3
+    extVersionCode = 4
     isNsfw = true
 }
 
