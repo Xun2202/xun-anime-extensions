@@ -112,8 +112,11 @@ internal class SankakuApi(
         page: SitePage,
         feed: Feed = Feed.EXPLORE,
     ): Listing<SankakuPost> {
+        // A run of hidden posts can produce several empty keyset pages. Widen only the
+        // next post request, using the site's cursor so the original ordering is preserved.
+        val limit = if (page.afterEmptyPage) SPARSE_POST_LIMIT else PAGE_SIZE
         val url =
-            browseUrl(url("v2", "posts", "keyset"), page, tags)
+            browseUrl(url("v2", "posts", "keyset"), page, tags, limit)
                 .apply {
                     if (feed == Feed.FOR_YOU) addQueryParameter("is_recommendation", "true")
                     if (feed == Feed.FOLLOWING) addQueryParameter("is_following", "true")
@@ -146,10 +149,11 @@ internal class SankakuApi(
         url: HttpUrl,
         page: SitePage,
         tags: String,
+        limit: Int = PAGE_SIZE,
     ): HttpUrl.Builder = url
         .newBuilder()
         .addQueryParameter("lang", "en")
-        .addQueryParameter("limit", PAGE_SIZE.toString())
+        .addQueryParameter("limit", limit.toString())
         .addQueryParameter("page", page.number.toString())
         .apply {
             if (tags.isNotBlank()) addQueryParameter("tags", tags)
@@ -164,7 +168,7 @@ internal class SankakuApi(
         val rows = body["data"] as? JsonArray ?: throw IOException("网站没有返回列表")
         val items = rows.filterIsInstance<JsonObject>().distinctBy { it.text("id") }.mapNotNull(parse)
         val cursor = body.obj("meta")?.text("next")?.takeIf { it.length <= 512 && it != page.cursor }
-        return Listing(items, cursor?.let { SitePage(page.number + 1, it) })
+        return Listing(items, cursor?.let { SitePage(page.number + 1, it, afterEmptyPage = rows.isEmpty()) })
     }
 
     suspend fun book(id: String): SankakuBook {
@@ -351,6 +355,7 @@ internal class SankakuApi(
 
     companion object {
         internal const val PAGE_SIZE = 30
+        private const val SPARSE_POST_LIMIT = 100
         private const val LOGIN_VIA_WEB = "登录未完成。请核对账号密码；若站点要求额外验证，请在内置网页完成登录。"
         internal const val LOGIN_HINT = "请在来源右上角的 WebView 中登录网站，返回后刷新"
         private const val ACCESS = "accessToken"

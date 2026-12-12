@@ -55,6 +55,56 @@ class SankakuMediaTest {
     }
 
     @Test
+    fun emptyPostWindowsAdvanceByCursorAndRestoreTheNormalLimit() = runBlocking {
+        val server = Fixture("www.idolcomplex.com", "i.sankakuapi.com")
+        val tags = "file_type:image order:date"
+        val calls = mutableListOf<Int>()
+        server.respond = { request ->
+            val url = request.url
+            assertEquals(tags, url.queryParameter("tags"))
+            assertEquals("/v2/posts/keyset", url.encodedPath)
+            val start = url.queryParameter("next")?.removePrefix("cursor-")?.toInt() ?: 0
+            val limit = url.queryParameter("limit")!!.toInt()
+            calls += limit
+            val end = start + limit
+            // The first visible post is beyond five normal pages.
+            val rows = listOf(175, 235).filter { it in start until end }.joinToString(",") {
+                """{"id":"post$it","file_type":"image/jpeg"}"""
+            }
+            json("""{"data":[$rows],"meta":{"next":"cursor-$end"}}""")
+        }
+        val cursors = SankakuCursors()
+        var position = cursors.get(tags, 1)!!
+        val first = server.api.list(tags, position)
+        assertTrue(first.items.isEmpty())
+        position = first.next!!
+        val second = server.api.list(tags, position)
+        assertTrue(second.items.isEmpty())
+        val third = server.api.list(tags, second.next!!)
+        assertEquals("post175", third.items.single().id)
+        cursors.update(tags, 1, third.next)
+        val next = server.api.list(tags, cursors.get(tags, 2)!!)
+        assertEquals("post235", next.items.single().id)
+        assertEquals(listOf(30, 100, 100, 30), calls)
+    }
+
+    @Test
+    fun emptyBooksAndTerminalPostPagesKeepTheirOriginalSemantics() = runBlocking {
+        val server = Fixture()
+        server.respond = { request ->
+            assertEquals("30", request.url.queryParameter("limit"))
+            if (request.url.queryParameter("next") == null && request.url.encodedPath == "/pools/keyset") {
+                json("""{"data":[],"meta":{"next":"book-cursor"}}""")
+            } else {
+                json("""{"data":[],"meta":{}}""")
+            }
+        }
+        val books = server.api.listBooks("", SitePage())
+        assertNull(server.api.listBooks("", books.next!!).next)
+        assertNull(server.api.list("", SitePage()).next)
+    }
+
+    @Test
     fun loginAndRefreshStayOnTheirOwnOrigins() = runBlocking {
         val store = WebsiteCookies()
         val old = "old_session"

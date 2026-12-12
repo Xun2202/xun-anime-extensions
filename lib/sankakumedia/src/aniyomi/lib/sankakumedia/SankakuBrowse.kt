@@ -36,6 +36,7 @@ internal enum class Feed(
 internal data class SitePage(
     val number: Int = 1,
     val cursor: String? = null,
+    val afterEmptyPage: Boolean = false,
 )
 
 internal fun catalogTags(
