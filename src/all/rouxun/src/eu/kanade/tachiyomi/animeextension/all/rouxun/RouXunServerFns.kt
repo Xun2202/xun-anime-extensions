@@ -6,17 +6,9 @@ import okhttp3.Request
 import okhttp3.Response
 
 /**
- * Server-function ids are hashes of the route file plus the export name, so they change when
- * rou.video rebuilds. The ids sit next to a stable pattern in `/assets/index-*.js`:
- *
- *  - each route chunk is `import("./<route>-<hash>.js")` and the matching `ut("<64 hex>")`
- *    follows within a short window (measured at 21–49 chars; the next route's `ut` is ~450
- *    away, so the window stays well clear of it)
- *  - the video-detail id is not next to an import; it is the `ut(...)` immediately after the
- *    `atob` + `charCodeAt(0)-` playlist decoder
- *
- * [FALLBACK] is the last set captured from the site. Discovery fills what it can; missing keys
- * keep the fallback so one unmatched route does not blank the whole extension.
+ * Pair route chunks with their own server handlers. The bundler renames the JS helper on
+ * each build. Older builds put the detail handler next to the playlist decoder instead.
+ * Keep [RouXunServerFns.FALLBACK] per route when a chunk cannot be identified.
  */
 internal enum class FnKey {
     VIDEO_LIST,
@@ -51,6 +43,7 @@ internal object RouXunServerFns {
     private val ROUTE_KEYS = mapOf(
         "home" to FnKey.HOME,
         "v.index" to FnKey.VIDEO_LIST,
+        "v._id.index" to FnKey.VIDEO_DETAIL,
         "search" to FnKey.SEARCH,
         "series" to FnKey.SERIES_LIST,
         "s._id" to FnKey.SERIES_DETAIL,
@@ -58,31 +51,27 @@ internal object RouXunServerFns {
         "cat" to FnKey.CAT,
     )
 
-    // The hyphen after the route name keeps `series` from matching `s._id` and `v.index` from matching `v._id`.
-    private val ROUTE_IMPORT = Regex(
-        """import\("\./(home|v\.index|search|series|s\._id|t\._id|cat)-[A-Za-z0-9_-]+\.js"\)""",
-    )
-    private val UT_CALL = Regex("""ut\("([0-9a-fA-F]{64})"\)""")
+    private val ROUTE_IMPORT = Regex("""import\("\./([A-Za-z0-9_.]+)-[A-Za-z0-9_-]+\.js"\)""")
+    private val HANDLER = Regex("""\.handler\(\s*[A-Za-z_$][A-Za-z0-9_$]*\(\s*"([0-9a-fA-F]{64})"\s*\)\s*\)""")
     private val SCRIPT_SRC = Regex("""src="(/assets/index-[A-Za-z0-9_-]+\.js)"""")
     private val ANY_INDEX = Regex("""(/assets/index-[A-Za-z0-9_-]+\.js)""")
     private val HEX_64 = Regex("[0-9a-f]{64}")
 
     private const val DETAIL_MARKER = "charCodeAt(0)-"
 
-    /** Chars after an import (or the detail marker) in which its `ut(...)` must appear. */
-    private const val UT_WINDOW = 200
+    private const val HANDLER_WINDOW = 200
 
     fun discover(indexJs: String): Map<FnKey, String> {
         val found = LinkedHashMap<FnKey, String>()
         for (match in ROUTE_IMPORT.findAll(indexJs)) {
             val key = ROUTE_KEYS[match.groupValues[1]] ?: continue
             if (key in found) continue
-            val id = utWithin(indexJs, match.range.last + 1) ?: continue
+            val id = handlerWithin(indexJs, match.range.last + 1) ?: continue
             found[key] = id
         }
         val markerAt = indexJs.indexOf(DETAIL_MARKER)
-        if (markerAt >= 0) {
-            utWithin(indexJs, markerAt + DETAIL_MARKER.length)?.let { found[FnKey.VIDEO_DETAIL] = it }
+        if (FnKey.VIDEO_DETAIL !in found && markerAt >= 0) {
+            handlerWithin(indexJs, markerAt + DETAIL_MARKER.length)?.let { found[FnKey.VIDEO_DETAIL] = it }
         }
         return found
     }
@@ -115,9 +104,10 @@ internal object RouXunServerFns {
 
     fun isHex64(value: String): Boolean = HEX_64.matches(value)
 
-    private fun utWithin(text: String, from: Int): String? {
-        val match = UT_CALL.find(text, from) ?: return null
-        if (match.range.first >= from + UT_WINDOW) return null
+    private fun handlerWithin(text: String, from: Int): String? {
+        // An import with no loader must never borrow the next chunk’s handler, even for an unknown route.
+        val window = text.substring(from, minOf(text.length, from + HANDLER_WINDOW)).substringBefore("import(")
+        val match = HANDLER.find(window) ?: return null
         return match.groupValues[1].lowercase()
     }
 

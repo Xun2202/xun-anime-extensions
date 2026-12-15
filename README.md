@@ -93,7 +93,9 @@ APK 直接下载：[`repo` 分支](https://github.com/Xun2202/xun-anime-extensio
 - 登录判断不再看有没有 `session_token` cookie（没登录的访问也会下发同名 cookie，所以打开过 WebView 就被当成已登录，筛选器卡在「正在加载」）。改为以收藏夹 API 的 `metadata.isLogged` 为准，进程内缓存，cookie 一变就失效。没登录时筛选器显示「（未登录）」。曾经加过的「登录」开关设置项已去掉（cookie 变化会自动失效，开关多余）。
 - 合成夹具测试 `XvideosXunParserTest`（13 个）+ 在线检查 `XvideosXunLiveCanaryTest`（默认不跑，见下面「金丝雀」）。
 
-### RouXun（rou.video / 肉視頻 重做版）— `src/all/rouxun`（v4，APK 14.4）
+### RouXun（rou.video / 肉視頻 重做版）— `src/all/rouxun`（v5，APK 14.5）
+
+v5 跟进新版站点脚本，按路由和对应的 `.handler(...)` 识别列表、详情等 8 个入口，兼容旧版详情入口。构建器更改短函数名或缺少某个入口时，不会串用相邻路由。
 
 官方仓库的 RouVideo 扩展在 2026-10 之后**完全没有数据**：rou.video 从 Next.js（页面里带 `script#__NEXT_DATA__`）换成了 TanStack Start 服务端渲染，旧扩展依赖的那段 JSON 不存在了。本扩展是独立的新插件（可与官方 RouVideo 并存，书架条目互不影响），完全改用站点自己的接口：
 

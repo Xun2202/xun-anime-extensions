@@ -51,10 +51,26 @@ class RouXunServerFnsTest {
     }
 
     @Test
-    fun discoverIgnoresUtOutsideTheWindow() {
+    fun discoversRenamedHelpersAndPrefersTheDetailRouteOverTheOldMarker() {
+        val js = route("v.index", '1').replace("ut(", "\$t(") +
+            route("v._id.index", '2').replace("ut(", "_a2(") +
+            route("v._id.edit", '3') + detail('4')
+        val found = RouXunServerFns.discover(js)
+        assertEquals(mapOf(FnKey.VIDEO_LIST to hex('1'), FnKey.VIDEO_DETAIL to hex('2')), found)
+    }
+
+    @Test
+    fun ignoresUnrelatedHashesAndNeverTakesAnotherRoutesHandler() {
+        val js = """import("./home-a.js"),x=ut("${hex('8')}"),""" +
+            route("v._id.edit", '1') + """import("./cat-b.js"),""" + route("search", '2')
+        assertEquals(mapOf(FnKey.SEARCH to hex('2')), RouXunServerFns.discover(js))
+    }
+
+    @Test
+    fun discoverIgnoresHandlerOutsideTheWindow() {
         val id = hex('a')
         // 400 sits past the 200-char pairing window and short of the next route's ut (~450 in the live bundle).
-        val js = """import("./home-abc.js")""" + "x".repeat(400) + """ut("$id")"""
+        val js = """import("./home-abc.js")""" + "x".repeat(400) + """.handler(ut("$id"))"""
         assertNull(RouXunServerFns.discover(js)[FnKey.HOME])
     }
 

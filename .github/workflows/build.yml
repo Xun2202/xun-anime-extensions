@@ -65,7 +65,7 @@ jobs:
         run: |
           TASKS=$(for m in $MODULES; do printf '%s:assembleRelease ' "$m"; done)
           echo "Building: $TASKS"
-          ./gradlew :src:all:xnxxxun:testDebugUnitTest --tests '*XnxxXunParserTest' :lib:sankakumedia:testDebugUnitTest $TASKS
+          ./gradlew :src:all:rouxun:testDebugUnitTest --tests '*RouXunServerFnsTest' :src:all:xnxxxun:testDebugUnitTest --tests '*XnxxXunParserTest' :lib:sankakumedia:testDebugUnitTest $TASKS
 
       - name: Clean up signing key
         if: always()
