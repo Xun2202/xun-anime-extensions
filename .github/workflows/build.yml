@@ -58,6 +58,7 @@ jobs:
         run: |
           python3 overlays/missavxun/prepare.py upstream
           cd upstream
+          ./gradlew :lib:playlistutils:spotlessApply :lib:m3u8server:spotlessApply :src:all:missavxun:spotlessApply --no-configuration-cache
           ./gradlew :src:all:missavxun:testDebugUnitTest --tests '*MissAvXunTest' :src:all:missavxun:assembleRelease
           cd src/all/missavxun/build
           mkdir -p "$RUNNER_TEMP/missav"
