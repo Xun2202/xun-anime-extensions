@@ -8,8 +8,10 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.jsonObject
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -26,6 +28,7 @@ internal object SearchText {
     // Restrict normalization to an entire catalogue number. Preserve names, C++,
     // percent signs and the spelling of multi-word searches.
     private val code = Regex("""([A-Za-z]{2,12})[-‐‑–—_\s]*(\d{2,7})([A-Za-z]?)""")
+    private val fc2 = Regex("""FC2[-‐‑–—_\s]*(?:PPV[-‐‑–—_\s]*)?(\d{4,9})""", RegexOption.IGNORE_CASE)
     private val hosts = setOf("missav.live", "missav.ai", "missav.ws")
     private val detail = Regex("""/(?:dm\d+/)?[a-z]{2}(?:-[a-z]{2})?/([\w.-]+)/?""", RegexOption.IGNORE_CASE)
 
@@ -37,7 +40,9 @@ internal object SearchText {
             return detail.matchEntire(url.encodedPath)?.groupValues?.get(1)
                 ?: throw IOException("请粘贴 MissAV 作品详情链接")
         }
-        val match = code.matchEntire(Normalizer.normalize(text, Normalizer.Form.NFKC)) ?: return text
+        val normalized = Normalizer.normalize(text, Normalizer.Form.NFKC)
+        fc2.matchEntire(normalized)?.let { return "FC2-PPV-${it.groupValues[1]}" }
+        val match = code.matchEntire(normalized) ?: return text
         val (prefix, number, suffix) = match.destructured
         return "${prefix.uppercase()}-$number${suffix.uppercase()}"
     }
@@ -58,19 +63,14 @@ internal fun checkStatus(status: Int, challenge: Boolean = false) {
 private class SearchResponse(
     val recommId: String? = null,
     val numberNextRecommsCalls: Int? = null,
-    val recomms: List<Suggestion>,
+    val recomms: JsonArray,
 )
-
-@Serializable
-private class RelatedResponse(val json: SearchResponse? = null)
 
 @Serializable
 private class Suggestion(val id: String, val values: Metadata? = null) {
     fun entry(): Entry? {
         if (id.isBlank() || id == "." || id == ".." || id.any { it in "/?#\\" }) return null
-        val base = id.lowercase().removeSuffix("-uncensored-leak")
-            .removeSuffix("-chinese-subtitle").removeSuffix("-english-subtitle")
-        val code = base.uppercase()
+        val code = MissAvCovers.baseCode(id).uppercase()
         val title = values?.title.orEmpty().trim()
         val label = when {
             title.isEmpty() -> code
@@ -78,7 +78,7 @@ private class Suggestion(val id: String, val values: Metadata? = null) {
             else -> "$code $title"
         }
         val prefix = values?.dm?.takeIf { it > 0 }?.let { "/dm$it" }.orEmpty()
-        return Entry("$prefix/en/$id", label, MissAvCovers.thumbnail(base))
+        return Entry("$prefix/en/$id", label, MissAvCovers.thumbnail(id))
     }
 }
 
@@ -135,16 +135,28 @@ internal class MissAvCatalog(
         return post(url, payload)
     }
 
-    private fun Position.accept(response: SearchResponse, pages: Int) {
+    // Isolate bad rows and partial failures in the two recommendation groups.
+    // Keep null slots during recovery so a malformed row cannot shift a page boundary.
+    private fun JsonArray.entries(): List<Entry?> = map { row ->
+        try {
+            json.decodeFromJsonElement<Suggestion>(row).entry()
+        } catch (_: SerializationException) {
+            null
+        }
+    }
+
+    private fun Position.accept(response: SearchResponse, pages: Int, recovering: Set<String>? = null) {
         val size = MissAvApi.RESULT_COUNT
-        val entries = response.recomms.map { it.entry() }
+        val entries = response.recomms.entries()
         if (entries.isNotEmpty() && entries.all { it == null }) throw IOException("MissAV 搜索结果格式异常")
         val items = mutableListOf<Entry>()
         val before = seen.size
         entries.forEachIndexed { index, item ->
-            if (item != null && seen.add(item.url.substringAfterLast('/')) && index >= (pages - 1) * size) {
-                items.add(item)
-            }
+            if (item == null) return@forEachIndexed
+            val id = item.url.substringAfterLast('/')
+            if (!seen.add(id)) return@forEachIndexed
+            val wanted = if (recovering == null) index >= (pages - 1) * size else id !in recovering
+            if (wanted) items.add(item)
         }
         next = response.recommId?.takeIf {
             it.isNotBlank() && seen.size > before && entries.size >= pages * size
@@ -156,14 +168,24 @@ internal class MissAvCatalog(
 
     // The service has a mutable next-page cursor, not a numeric offset. Rebuild
     // up to the requested page in small batches, without emitting earlier pages.
-    private suspend fun restore(query: String, page: Int): Position {
+    private suspend fun restore(query: String, page: Int, known: Set<String>?): Position {
         val fresh = Position()
+        // Rankings can change while the cursor is expired. When we still have
+        // the previous IDs, keep unseen rows even if they moved above the cut.
+        val unseen = mutableListOf<Entry>()
         while (fresh.page < page) {
             val pages = minOf(5, page - fresh.page)
-            fresh.accept(request(query, fresh.next, pages * MissAvApi.RESULT_COUNT), pages)
+            fresh.accept(request(query, fresh.next, pages * MissAvApi.RESULT_COUNT), pages, known)
+            if (known != null) unseen.addAll(fresh.result.items)
             if (fresh.next == null) break
         }
-        if (fresh.page < page) fresh.result = Listing(emptyList(), false)
+        if (known != null) {
+            fresh.seen.addAll(known)
+            fresh.result = Listing(unseen, fresh.next != null)
+        } else if (fresh.page < page) {
+            fresh.result = Listing(emptyList(), false)
+        }
+        fresh.page = page
         return fresh
     }
 
@@ -190,7 +212,8 @@ internal class MissAvCatalog(
                     return@withLock state.result
                 }
             }
-            val fresh = restore(query, page)
+            val known = state.seen.takeIf { page > 1 && page == state.page + 1 }
+            val fresh = restore(query, page, known)
             cursor.state = fresh
             fresh.result
         }
@@ -199,9 +222,14 @@ internal class MissAvCatalog(
     suspend fun related(path: String): List<Entry> {
         val id = path.substringBefore('?').substringBefore('#').trimEnd('/').substringAfterLast('/')
         if (id.isBlank()) return emptyList()
-        val groups = post<List<RelatedResponse>>(MissAvApi.relatedURL(), MissAvApi.relatedData(uuid(), id))
-        if (groups.isNotEmpty() && groups.none { it.json != null }) throw IOException("MissAV 推荐请求失败")
-        return groups.flatMap { it.json?.recomms.orEmpty() }.filterNot { it.id == id }
-            .distinctBy { it.id }.mapNotNull { it.entry() }
+        val groups = post<JsonArray>(MissAvApi.relatedURL(), MissAvApi.relatedData(uuid(), id))
+        val pages = groups.mapNotNull { group ->
+            val response = (group as? JsonObject)?.get("json") as? JsonObject
+            response?.get("recomms") as? JsonArray
+        }
+        if (groups.isNotEmpty() && pages.isEmpty()) throw IOException("MissAV 推荐请求失败")
+        val items = pages.flatMap { it.entries().filterNotNull() }
+        if (items.isEmpty() && pages.any { it.isNotEmpty() }) throw IOException("MissAV 推荐结果格式异常")
+        return items.filterNot { it.url.substringAfterLast('/') == id }.distinctBy { it.url.substringAfterLast('/') }
     }
 }

@@ -6,7 +6,7 @@ plugins {
 
 yuzono {
     name = "MissAV Xun"
-    versionCode = 37
+    versionCode = 38
     contentWarning = ContentWarning.NSFW
     libVersion = "16"
 
@@ -32,6 +32,7 @@ dependencies {
 }
 
 android {
+    testOptions.unitTests.isReturnDefaultValues = true
     sourceSets.named("test") {
         java.directories.clear()
         kotlin.directories.clear()
@@ -41,6 +42,7 @@ android {
 
 dependencies {
     testImplementation(libs.junit)
+    testImplementation(libs.nanohttpd.fork)
     testImplementation(libs.bundles.common)
     testImplementation(project(":extensions-lib"))
 }

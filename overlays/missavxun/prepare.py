@@ -18,6 +18,7 @@ for name in ['MissAvApi.kt', 'MissAVFilters.kt']:
     text = (original / 'src' / package.replace('.', '/') / name).read_text()
     text = text.replace('package ' + package + '\n', 'package ' + package + 'xun\n')
     if name == 'MissAVFilters.kt':
+        text = text.replace("options[state].second.takeUnless { state == 0 }", "options.getOrNull(state)?.second?.takeIf { it.isNotBlank() }")
         # Index zero means "unspecified". Upstream labels that slot "Release date".
         text = text.replace('Pair("Release date", "released_at"),', 'Pair("默认排序", ""),\n            Pair("发行日期", "released_at"),')
         for old, new in [
@@ -63,3 +64,31 @@ replace_once(server, signature + 'String =', signature + 'Pair<String, String> =
 for spaces in (16, 20):
     indent = ' ' * spaces
     replace_once(server, '\n' + indent + 'content\n', '\n' + indent + 'response.request.url.toString() to content\n')
+
+# Some CDNs return an HTML or JSON error with HTTP 200. Never turn those
+# bodies into local media URLs or cache them as successfully downloaded TS.
+replace_once(server, '        val lines = content.lines()', r'''        val lines = content.trimStart().removePrefix("\uFEFF").trimStart().lines().map { it.trim() }
+        if (lines.firstOrNull() != "#EXTM3U") {
+            throw UpstreamStatusException(502, originalUrl, "Invalid media playlist")
+        }
+        var nextIsVariant = false''')
+replace_once(server, '                line.startsWith("#") || line.isBlank() -> {', '''                line.startsWith("#EXT-X-STREAM-INF:") -> {
+                    nextIsVariant = true
+                    modifiedLines.add(line)
+                }
+                line.startsWith("#") || line.isBlank() -> {''')
+replace_once(server, '''                    if (resolvedUrl.contains(".m3u8", ignoreCase = true)) {
+                        val encodedUrl = URLEncoder.encode(resolvedUrl, Charsets.UTF_8.name())''',
+             '''                    val isPlaylist = nextIsVariant || resolvedUrl.toHttpUrlOrNull()?.encodedPath?.endsWith(".m3u8", true) == true
+                    nextIsVariant = false
+                    if (isPlaylist) {''')
+replace_once(server, '            val stripped = stripInterleavedJunk(plaintext)', r'''            if (plaintext.isEmpty() || plaintext[0] != 0x47.toByte()) {
+                val prefix = String(plaintext, 0, minOf(plaintext.size, 128), Charsets.UTF_8)
+                    .removePrefix("\uFEFF").trimStart().lowercase()
+                if (plaintext.isEmpty() || prefix.startsWith("<html") || prefix.startsWith("<!doctype") ||
+                    prefix.startsWith("<?xml") || prefix.startsWith("<error") || prefix.startsWith("{\"")
+                ) {
+                    throw UpstreamStatusException(502, url, "Empty or non-media segment")
+                }
+            }
+            val stripped = stripInterleavedJunk(plaintext)''')

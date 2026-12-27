@@ -52,7 +52,9 @@ abstract class MissAV : AniSource(), ConfigurableAnimeSource {
     }
     private val streams by lazy { M3u8Integration(client) }
 
-    override fun OkHttpClient.Builder.configureClient() = addInterceptor(MissAvCovers { baseUrl })
+    private val covers = MissAvCovers { baseUrl }
+
+    override fun OkHttpClient.Builder.configureClient() = addInterceptor(covers)
 
     override val supportsLatest = true
     override val hasRelatedAnime = true
@@ -67,6 +69,7 @@ abstract class MissAV : AniSource(), ConfigurableAnimeSource {
         it.url = url
         it.title = title
         it.thumbnail_url = cover
+        covers.remember(this)
     }
 
     private fun Listing.page() = AnimesPage(items.map { it.toAnime() }, hasNext)

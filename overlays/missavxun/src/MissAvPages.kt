@@ -28,19 +28,36 @@ internal object MissAvPages {
     }
 
     private fun Element.media(vararg attributes: String): String? =
-        attributes.firstNotNullOfOrNull { attr -> absUrl(attr).toHttpUrlOrNull()?.toString() }
+        attributes.firstNotNullOfOrNull { key ->
+            if (attr(key).isBlank()) null else absUrl(key).toHttpUrlOrNull()?.toString()
+        }
+
+    private fun poster(element: Element): String? =
+        element.select("video[data-poster], video[poster]").firstNotNullOfOrNull { it.media("data-poster", "poster") }
+
+    private fun fallbackCover(path: String): String? {
+        val id = path.trimEnd('/').substringAfterLast('/')
+        return id.takeIf { it.any(Char::isDigit) && it.all { c -> c.isLetterOrDigit() || c in "-_." } }
+            ?.let(MissAvCovers::thumbnail)
+    }
 
     fun listing(doc: Document, page: Int): Listing {
         checkPage(doc)
         val cards = doc.select("div.thumbnail")
         val items = cards.mapNotNull { card ->
-            val link = card.selectFirst("a.text-secondary[href]") ?: card.selectFirst("a[href]") ?: return@mapNotNull null
-            val url = link.absUrl("href").toHttpUrlOrNull() ?: return@mapNotNull null
-            if (url.host.removePrefix("www.") !in mirrors || url.encodedPath == "/") return@mapNotNull null
-            val image = card.selectFirst("img")
-            val title = sequenceOf(link.text(), link.attr("title"), image?.attr("alt").orEmpty())
+            val links = card.select("a[href]").sortedByDescending { it.hasClass("text-secondary") }
+            val (link, url) = links.firstNotNullOfOrNull { anchor ->
+                val href = anchor.attr("href").trim()
+                if (href.isEmpty() || href.startsWith('#')) return@firstNotNullOfOrNull null
+                val target = anchor.absUrl("href").toHttpUrlOrNull() ?: return@firstNotNullOfOrNull null
+                if (target.host.removePrefix("www.") !in mirrors || target.encodedPath == "/") null else anchor to target
+            } ?: return@mapNotNull null
+            val images = card.select("img")
+            val title = sequenceOf(link.text(), link.attr("title"), images.firstOrNull()?.attr("alt").orEmpty())
                 .map { it.trim() }.firstOrNull { it.isNotBlank() } ?: return@mapNotNull null
-            Entry(url.encodedPath, title, image?.media("data-src", "data-original", "src"))
+            val cover = images.firstNotNullOfOrNull { it.media("data-src", "data-original", "data-lazy-src") }
+                ?: poster(card) ?: images.firstNotNullOfOrNull { it.media("src") } ?: fallbackCover(url.encodedPath)
+            Entry(url.encodedPath, title, cover)
         }.distinctBy { it.url }
         if (items.isEmpty() && (page == 1 || cards.isNotEmpty())) throw IOException("MissAV 未返回可识别的作品列表，请检查站点或切换镜像")
         return Listing(items, items.isNotEmpty() && doc.selectFirst("a[rel=next][href]") != null)
@@ -48,12 +65,15 @@ internal object MissAvPages {
 
     fun detail(doc: Document): Entry {
         checkPage(doc)
-        val title = doc.selectFirst("h1.text-base, h1")?.text()?.takeIf { it.isNotBlank() }
+        val title = doc.selectFirst("h1.text-base")?.text()?.takeIf { it.isNotBlank() }
+            ?: doc.selectFirst("h1")?.text()?.takeIf { it.isNotBlank() }
             ?: doc.selectFirst("meta[property=og:title]")?.attr("content")?.takeIf { it.isNotBlank() }
             ?: throw IOException("MissAV 未返回作品详情，请检查站点验证或切换镜像")
-        val cover = doc.selectFirst("video.player, video[poster]")?.media("data-poster", "poster")
+        val path = doc.location().toHttpUrl().encodedPath
+        val cover = doc.selectFirst("video.player")?.media("data-poster", "poster")
             ?: doc.selectFirst("meta[property=og:image]")?.media("content")
-        return Entry(doc.location().toHttpUrl().encodedPath, title, cover)
+            ?: poster(doc) ?: fallbackCover(path)
+        return Entry(path, title, cover)
     }
 
     fun playlist(doc: Document): String {
@@ -61,14 +81,17 @@ internal object MissAvPages {
         val base = doc.location().toHttpUrl()
         for (script in doc.select("script:not([src])")) {
             val text = script.data()
-            val scriptData = if ("function(p,a,c,k,e,d)" in text) {
-                runCatching { Unpacker.unpack(text) }.getOrNull().orEmpty()
+            val unpacked = if ("function(p,a,c,k,e,d)" in text) {
+                runCatching { Unpacker.unpack(text) }.getOrNull()
             } else {
-                text
+                null
             }
-            for (match in sourceAssignment.findAll(scriptData)) {
-                val url = base.resolve(match.groupValues[1].replace("\\/", "/")) ?: continue
-                if (url.encodedPath.endsWith(".m3u8", ignoreCase = true)) return url.toString()
+            for (data in listOfNotNull(unpacked, text)) {
+                for (match in sourceAssignment.findAll(data)) {
+                    val raw = match.groupValues[1].replace("\\/", "/").replace("\\u0026", "&")
+                    val url = base.resolve(raw) ?: continue
+                    if (url.encodedPath.endsWith(".m3u8", ignoreCase = true)) return url.toString()
+                }
             }
         }
         return doc.select("video.player[src], video source[src]").firstNotNullOfOrNull {
