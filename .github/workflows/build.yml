@@ -162,7 +162,7 @@ jobs:
       - name: Verify new extension signatures and index entries
         run: |
           python3 - <<'PY'
-          import json, os, pathlib, re, subprocess, zipfile
+          import base64, hashlib, json, os, pathlib, re, subprocess, zipfile
           expected = json.loads(pathlib.Path('repo.json').read_text())['meta']['signingKeyFingerprint']
           apksigner = sorted(pathlib.Path(os.environ['ANDROID_HOME']).glob('build-tools/*/apksigner'))[-1]
           index = {item['pkg']: item for item in json.loads(pathlib.Path('repo/index.min.json').read_text())}
@@ -175,9 +175,11 @@ jobs:
               pkg = f'eu.kanade.tachiyomi.animeextension.all.{module}'
               item = index[pkg]
               apk = pathlib.Path('repo/apk') / item['apk']
-              output = subprocess.check_output([str(apksigner), 'verify', '--print-certs', str(apk)], text=True)
-              match = re.search(r'(?m)^(?:V[0-9]+ )?Signer[^\n]*certificate SHA-256 digest:\s*([0-9A-Fa-f:]+)', output)
-              assert match and match.group(1).replace(':', '').lower() == expected, f'{label}: unexpected signer'
+              # Hash the actual certificate, independent of the SDK's V2/V3 signer labels.
+              output = subprocess.check_output([str(apksigner), 'verify', '--print-certs-pem', str(apk)], text=True)
+              certs = re.findall(r'-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----', output, re.S)
+              digests = {hashlib.sha256(base64.b64decode(''.join(c.split()), validate=True)).hexdigest() for c in certs}
+              assert digests == {expected}, f'{label}: unexpected signing certificate(s) {digests}'
               if base_url is not None:
                   assert item['name'] == f'Aniyomi: {label}' and item['code'] >= 1 and item['nsfw'] == 1
                   sources = item['sources']
@@ -190,6 +192,7 @@ jobs:
                   with zipfile.ZipFile(apk) as archive:
                       assert any(archive.read(path) == icon for path in archive.namelist() if path.endswith('.png'))
               print(f'{label}: verified signer and published index entry')
+          PY
 
       - name: Publish repo branch
         env:
