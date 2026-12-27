@@ -16,6 +16,15 @@ APK 直接下载：[`repo` 分支](https://github.com/Xun2202/xun-anime-extensio
 
 ## 扩展列表
 
+### MissAV Xun 16.36
+
+这是 Yūzōnō MissAV 16.35 的替换版。先暂停正在下载的任务，在 Anikku「浏览 → 扩展」只卸载原版 MissAV 插件，然后刷新 Xun 仓库并安装 **MissAV Xun**。不要删除书架条目、清空应用数据或同时安装两个插件。来源仍显示 **MissAV**，保留原来的来源 ID 和分片续传路径。插件偏好可能需要重新选择。
+
+- 关键词搜索直接使用站点的搜索接口。支持番号连写、空格和全角符号，以及作品详情链接。清空搜索框可按分类和排序浏览。
+- 修复搜索、翻页、相关推荐的 JSON 重复编码。验证、限流和接口错误会显示不同提示。
+- 改善列表、详情和播放列表解析。重定向后按最终地址解析相对路径，新增 1080p 首选项。
+- 源码和测试见 [overlays/missavxun](overlays/missavxun)。使用固定的 Yūzōnō API 16 构建工具及原图标，在无发布密钥的任务中编译，签名和索引检查由本仓完成。
+
 ### Jellyfin Xun — `src/all/jellyfinxun`（v8，APK 14.8）
 
 通过 HTTPS 连接自己的 Jellyfin。用普通播放账号浏览、搜索和原画播放，支持系统信任的证书和私有 CA。设置界面支持中文和英文。配置、限制与测试见 [使用说明](src/all/jellyfinxun/README.md)。

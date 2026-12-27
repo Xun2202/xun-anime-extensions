@@ -16,7 +16,62 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  missav:
+    name: Test and build MissAV Xun (API 16)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check out the pinned API 16 toolchain
+        uses: actions/checkout@v4
+        with:
+          repository: yuzono/anime-extensions
+          ref: 3057561f8f166e1feef3a849c0532dfd0caf8015
+          persist-credentials: false
+          path: upstream
+          sparse-checkout: |
+            common
+            compiler
+            core
+            extensions-lib
+            gradle
+            lib/playlistutils
+            lib/unpacker
+            lib/m3u8server
+            lib/javcoverfetcher
+            src/all/missav
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: 25
+          distribution: temurin
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: true
+
+      - name: Build and test without the release key
+        run: |
+          python3 overlays/missavxun/prepare.py upstream
+          cd upstream
+          ./gradlew :src:all:missavxun:testDebugUnitTest --tests '*MissAvXunTest' :src:all:missavxun:assembleRelease
+          cd src/all/missavxun/build
+          mkdir -p "$RUNNER_TEMP/missav"
+          cp outputs/apk/release/*.apk "$RUNNER_TEMP/missav/unsigned.apk"
+          cp keiyoushi-source-info.json "$RUNNER_TEMP/missav/source.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: missav-extension
+          path: ${{ runner.temp }}/missav/
+          if-no-files-found: error
+          retention-days: 1
+
   build:
+    needs: missav
     name: Build extensions & publish repo branch
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -67,6 +122,20 @@ jobs:
           echo "Building: $TASKS"
           ./gradlew :src:all:rouxun:testDebugUnitTest --tests '*RouXunServerFnsTest' :src:all:xnxxxun:testDebugUnitTest --tests '*XnxxXunParserTest' :lib:sankakumedia:testDebugUnitTest $TASKS
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: missav-extension
+          path: ${{ runner.temp }}/missav/
+      - name: Sign MissAV Xun
+        env:
+          ALIAS: ${{ secrets.ALIAS }}
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          apksigner=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          "$apksigner" sign --ks signingkey.jks --ks-key-alias "$ALIAS" --ks-pass env:KEY_STORE_PASSWORD --key-pass env:KEY_PASSWORD \
+            --out "$RUNNER_TEMP/missav/signed.apk" "$RUNNER_TEMP/missav/unsigned.apk"
+
       - name: Clean up signing key
         if: always()
         run: rm -f signingkey.jks
@@ -77,6 +146,9 @@ jobs:
           INSPECTOR_LINK="$(curl -s "https://api.github.com/repos/komikku-app/aniyomi-extensions-inspector/releases/latest" | jq -r '.assets[0].browser_download_url')"
           curl -L "$INSPECTOR_LINK" -o ./Inspector.jar
           java -jar ./Inspector.jar "repo/apk" "output.json" "tmp"
+          python3 overlays/missavxun/index.py "$RUNNER_TEMP/missav/source.json"
+          version=$(jq -er '.versionName | select(test("^16[.][0-9]+$"))' "$RUNNER_TEMP/missav/source.json")
+          cp "$RUNNER_TEMP/missav/signed.apk" "repo/apk/aniyomi-all.missavxun-v$version.apk"
           python3 ./.github/scripts/create-repo.py index
 
       - name: Upload APKs as artifact
@@ -94,6 +166,7 @@ jobs:
           apksigner = sorted(pathlib.Path(os.environ['ANDROID_HOME']).glob('build-tools/*/apksigner'))[-1]
           index = {item['pkg']: item for item in json.loads(pathlib.Path('repo/index.min.json').read_text())}
           for module, label, base_url in (
+              ('missavxun', 'MissAV Xun', 'https://missav.live'),
               ('xnxxxun', 'XNXX Xun', None),
               ('idolcomplexxun', 'Idol Complex Xun', 'https://www.idolcomplex.com'),
               ('sankakucomplexxun', 'Sankaku Complex Xun', 'https://www.sankakucomplex.com'),
@@ -107,7 +180,10 @@ jobs:
               if base_url is not None:
                   assert item['name'] == f'Aniyomi: {label}' and item['code'] >= 1 and item['nsfw'] == 1
                   sources = item['sources']
-                  assert len(sources) == 1 and sources[0]['name'] == label and sources[0]['baseUrl'] == base_url
+                  source_name = 'MissAV' if module == 'missavxun' else label
+                  assert len(sources) == 1 and sources[0]['name'] == source_name and sources[0]['baseUrl'] == base_url
+                  if module == 'missavxun':
+                      assert sources[0]['id'] == '168969881246615628' and item['version'] == f"16.{item['code']}"
                   icon = (pathlib.Path('repo/icon') / f'{pkg}.png').read_bytes()
                   assert icon.startswith(bytes.fromhex('89504e470d0a1a0a'))
                   with zipfile.ZipFile(apk) as archive:

@@ -1,0 +1,6 @@
+MissAV Xun is adapted from Yūzōnō anime-extensions, src/all/missav, version 16.35
+https://github.com/yuzono/anime-extensions/tree/3057561f8f166e1feef3a849c0532dfd0caf8015/src/all/missav
+Apache License 2.0 (see the repository LICENSE).
+Changes by Xun2202: replacement package, search, paging, related items, filters,
+listing and detail parsing, stream discovery, error handling and tests.
+The original source ID, mirrors, artwork and playback/download protocol are retained.
