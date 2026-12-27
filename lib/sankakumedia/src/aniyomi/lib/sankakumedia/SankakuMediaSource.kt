@@ -214,7 +214,9 @@ abstract class SankakuMediaSource(
         }
         anime.url.startsWith("/collections/") -> {
             val item = api.collection(itemId("/collections/", anime.url))
-            item.postIds.mapIndexed { index, id -> episode("/posts/$id", "帖子 ${index + 1} · #$id", index + 1, item.previews[id]) }
+            item.postIds.mapIndexed { index, id ->
+                episode("/posts/$id", item.postTitle(index), index + 1, item.previews[id]?.url)
+            }
         }
         anime.url.startsWith("/series/") -> {
             emptyList()
@@ -252,21 +254,22 @@ abstract class SankakuMediaSource(
                     .firstOrNull()
                     ?.post
                     ?.let { cover ->
-                        api.related(cover.path, cover.tags).filterNot { it.id in own }.map { it.toAnime() }
+                        api.related(cover.path, cover.tags, own).map { it.toAnime() }
                     }.orEmpty()
             }
         }
         anime.url.startsWith("/collections/") -> {
             val collection = api.collection(itemId("/collections/", anime.url))
             val groups =
-                collection.bookIds.map { id -> group("/books/$id", "图集 #$id", "图集", collection.previews[id], null) } +
-                    collection.seriesIds.map { id -> group("/series/$id", "图集系列 #$id", "图集系列", collection.previews[id], null) }
+                collection.bookIds.map { id -> group("/books/$id", "图集 #$id", "图集", collection.previews[id]?.url, null) } +
+                    collection.seriesIds.map { id -> group("/series/$id", "图集系列 #$id", "图集系列", collection.previews[id]?.url, null) }
             groups.ifEmpty {
                 collection.postIds
                     .firstOrNull()
                     ?.let { id ->
                         val own = collection.postIds.toSet()
-                        api.related("/posts/$id", emptyList()).filterNot { it.id in own }.map { it.toAnime() }
+                        val tags = collection.previews[id]?.labels?.tags.orEmpty()
+                        api.related("/posts/$id", tags, own).map { it.toAnime() }
                     }.orEmpty()
             }
         }
@@ -334,7 +337,7 @@ abstract class SankakuMediaSource(
         "/collections/$id",
         name,
         "集合",
-        previews.values.firstOrNull(),
+        previews.values.firstNotNullOfOrNull { it.url },
         author,
         details,
         if (details) {
@@ -431,10 +434,7 @@ abstract class SankakuMediaSource(
                         add("${post.type.label} · #${post.id}")
                         if (post.width != null && post.height != null) add("${post.width} × ${post.height}")
                         if (post.timeMillis > 0L) add("发布于 ${DateFormat.getDateInstance().format(Date(post.timeMillis))}")
-                        post.durationSeconds?.takeIf { it.isFinite() && it > 0 }?.let {
-                            val seconds = it.toInt()
-                            add("时长 ${seconds / 60}:${(seconds % 60).toString().padStart(2, '0')}")
-                        }
+                        post.durationSeconds?.let { add("时长 ${formatDuration(it)}") }
                         if (post.requiresLogin && !api.hasWebsiteSession()) add(SankakuApi.LOGIN_HINT)
                     }.joinToString("\n")
             }
@@ -463,11 +463,11 @@ abstract class SankakuMediaSource(
     override fun episodeListParse(response: Response): List<SEpisode> = throw UnsupportedOperationException()
 
     private class LibraryFilter : AnimeFilter.Select<String>("浏览范围", Library.entries.map { it.label }.toTypedArray()) {
-        val selected: Library get() = Library.entries[state]
+        val selected: Library get() = Library.entries.getOrNull(state) ?: Library.POSTS
     }
 
     private class FeedFilter : AnimeFilter.Select<String>("内容入口", Feed.entries.map { it.label }.toTypedArray()) {
-        val selected: Feed get() = Feed.entries[state]
+        val selected: Feed get() = Feed.entries.getOrNull(state) ?: Feed.EXPLORE
     }
 
     private class MediaFilter(
@@ -480,7 +480,7 @@ abstract class SankakuMediaSource(
                 }.toTypedArray(),
             initial.ordinal,
         ) {
-        val selected: MediaType get() = MediaType.entries[state]
+        val selected: MediaType get() = MediaType.entries.getOrNull(state) ?: MediaType.ALL
     }
 
     private class SortFilter : AnimeFilter.Select<String>("排序", arrayOf("跟随内容入口", "最新发布", "热门", "Top", "最近被收藏", "最近被评分")) {
@@ -492,15 +492,15 @@ abstract class SankakuMediaSource(
                 "order:quality",
                 "order:recently_favorited",
                 "order:recently_voted",
-            )[state]
+            ).getOrNull(state)
     }
 
     private class RatingFilter : AnimeFilter.Select<String>("内容分级", arrayOf("站点默认", "Safe (S)", "Questionable (Q)", "Explicit (E)")) {
-        val tag: String? get() = listOf(null, "s", "q", "e")[state]
+        val tag: String? get() = listOf(null, "s", "q", "e").getOrNull(state)
     }
 
     private class PeriodFilter : AnimeFilter.Select<String>("发布日期（帖子／图集）", arrayOf("不限", "今天", "近 7 天", "近 30 天", "近一年")) {
-        val days: Int? get() = listOf(null, 1, 7, 30, 365)[state]
+        val days: Int? get() = listOf(null, 1, 7, 30, 365).getOrNull(state)
     }
 
     private class DateFilter : AnimeFilter.Text("自定义日期（YYYY-MM-DD 或 起始..结束）")

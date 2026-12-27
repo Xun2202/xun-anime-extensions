@@ -389,6 +389,20 @@ class SankakuMediaTest {
     }
 
     @Test
+    fun groupRecommendationsFallBackToTagsIfAllResultsBelongToTheGroup() = runBlocking {
+        val server = Fixture()
+        val calls = mutableListOf<String?>()
+        server.respond = { request ->
+            calls += request.url.queryParameter("tags")
+            val id = if (calls.size == 1) "B" else "C"
+            json("""{"data":[{"id":"$id","file_type":"image/jpeg"}]}""")
+        }
+        val related = server.api.related("/posts/A", listOf("lake"), setOf("A", "B"))
+        assertEquals(listOf("recommended_for_post:A", "lake"), calls)
+        assertEquals("C", related.single().id)
+    }
+
+    @Test
     fun recommendationLimitAndRepeatedCursorsEndCleanly() = runBlocking {
         val server = Fixture()
         var limit = "3"

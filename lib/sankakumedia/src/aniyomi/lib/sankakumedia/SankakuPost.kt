@@ -35,12 +35,6 @@ internal data class SankakuPost(
     companion object {
         fun idFromPath(path: String): String = itemId("/posts/", path)
 
-        private fun usefulTag(name: String): Boolean {
-            val tag = name.lowercase().replace(' ', '_')
-            return tag.isNotBlank() && tag != "null" && !tag.endsWith("_request") &&
-                !tag.startsWith("unknown_") && tag !in setOf("original", "anonymous", "highres", "absurdres", "tagme")
-        }
-
         fun parse(data: JsonObject): SankakuPost? {
             val id = data.text("id")?.takeIf(ENTRY_ID::matches) ?: return null
             if (!data.visible()) return null
@@ -52,53 +46,108 @@ internal data class SankakuPost(
                     fileType.startsWith("image/") && fileType != "image/svg+xml" -> MediaType.IMAGE
                     else -> return null
                 }
-            val tags = (data["tags"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
-
-            fun tagName(tag: JsonObject) = tag.text("tagName") ?: tag.text("name_en") ?: tag.text("name") ?: tag.text("name_ja")
-
-            fun label(kind: Long) = tags.firstNotNullOfOrNull { tag ->
-                if (tag.long("type") == kind) tagName(tag)?.takeIf(::usefulTag) else null
-            }
-            val artist = label(1)
-            val subject = label(4)
-            val work = label(3)
-            val names = (listOfNotNull(artist, subject, work) + tags.mapNotNull(::tagName)).distinct()
-            val general = data["tag_names"] as? JsonArray
-            val keywords = general.orEmpty().mapNotNull { (it as? JsonPrimitive)?.content }.filter(::usefulTag)
-            val uploader =
-                data
-                    .obj("author")
-                    ?.let { it.text("display_name") ?: it.text("name") }
-                    ?.takeUnless { data.text("is_anonymous") == "true" }
-            val description =
-                listOfNotNull(subject, work, artist)
-                    .ifEmpty {
-                        listOfNotNull(label(0)) + keywords.take(2)
-                    }.distinct()
-                    .take(3)
-                    .joinToString(" · ") { it.replace('_', ' ') }
-                    .ifBlank { uploader?.let { "投稿 · $it" }.orEmpty() }
-            val title =
-                data.text("title") ?: data.text("title_en") ?: data.text("title_ja")
-                    ?: listOf(description, "${type.label} #$id").filter(String::isNotBlank).joinToString(" · ")
+            val labels = PostLabels.parse(data, id)
+            val width = data.dimension("width")
+            val height = data.dimension("height")
+            val duration =
+                sequenceOf("video_duration", "duration")
+                    .mapNotNull { data.text(it)?.toDoubleOrNull() }
+                    .firstOrNull { it.isFinite() && it > 0 }
+            val caption =
+                labels.caption ?: listOfNotNull(
+                    duration?.takeIf { type == MediaType.VIDEO }?.let(::formatDuration),
+                    if (width != null && height != null) "${width}×$height" else null,
+                ).joinToString(" · ").ifBlank { null }
+            val title = labels.original ?: listOfNotNull(caption, "${type.label} #$id").joinToString(" · ")
             val timestamp = data.obj("created_at")?.long("s") ?: data.long("created_at") ?: 0
             return SankakuPost(
                 id,
                 type,
                 title,
-                artist,
+                labels.artist,
                 mediaUrl(data.text("preview_url")) ?: mediaUrl(data.text("sample_url")),
-                names,
+                labels.tags,
                 timestamp.coerceIn(0, Long.MAX_VALUE / 1000) * 1000,
-                data.long("width")?.toInt()?.takeIf { it > 0 },
-                data.long("height")?.toInt()?.takeIf { it > 0 },
-                data.text("video_duration")?.toDoubleOrNull(),
+                width,
+                height,
+                duration,
                 data.text("redirect_to_signup") == "true" || data.text("is_restricted_anonymous_upload") == "true",
                 data.text("is_premium") == "true",
                 data.score(),
             )
         }
     }
+}
+
+// Collection previews have labels but no MIME type, and may lack even the thumbnail URL.
+internal data class PostLabels(
+    val original: String?,
+    val caption: String?,
+    val artist: String?,
+    val tags: List<String>,
+) {
+    companion object {
+        private val ignored = setOf("null", "original", "anonymous", "unknown", "highres", "absurdres", "tagme")
+
+        private fun key(text: String) = text.trim().lowercase().replace(' ', '_')
+
+        private fun useful(text: String): Boolean {
+            val tag = key(text)
+            return tag.isNotBlank() && tag !in ignored && !tag.endsWith("_request") && !tag.startsWith("unknown_")
+        }
+
+        private fun tagName(tag: JsonObject) = tag.text("tagName") ?: tag.text("name_en") ?: tag.text("name") ?: tag.text("name_ja")
+
+        fun parse(data: JsonObject, id: String): PostLabels {
+            val original =
+                sequenceOf("title", "title_zh", "title_en", "title_ja", "name")
+                    .mapNotNull { data.text(it)?.trim() }
+                    .firstOrNull { value ->
+                        value != id && value != "#$id" && MediaType.entries.none { value == "${it.label} #$id" }
+                    }
+            val tags = data.objects("tags")
+
+            fun label(kind: Long) = tags.firstNotNullOfOrNull { tag ->
+                if (tag.long("type") == kind) tagName(tag)?.takeIf(::useful) else null
+            }
+
+            val artist = label(1)
+            val subject = label(4)
+            val work = label(3)
+            // Some responses contain only a flat tag list. Avoid copying hundreds of tags per card.
+            val keywords =
+                sequenceOf("tag_names", "tags")
+                    .flatMap { (data[it] as? JsonArray).orEmpty().asSequence() }
+                    .mapNotNull { (it as? JsonPrimitive)?.takeIf { value -> value.isString }?.content?.trim() }
+                    .filter(::useful)
+            val names =
+                (listOfNotNull(artist, subject, work).asSequence() + tags.asSequence().mapNotNull(::tagName) + keywords)
+                    .filter(::useful)
+                    .distinctBy(::key)
+                    .take(20)
+                    .toList()
+            val description =
+                listOfNotNull(subject, work, artist)
+                    .ifEmpty { (listOfNotNull(label(0)) + keywords.take(2) + names).distinctBy(::key).take(2) }
+                    .distinctBy(::key)
+                    .joinToString(" · ") { it.replace('_', ' ') }
+            val uploader =
+                data.obj("author")
+                    ?.let { it.text("display_name") ?: it.text("name") }
+                    ?.takeIf { data.text("is_anonymous") !in listOf("true", "1") && useful(it) }
+            return PostLabels(original, original ?: description.ifBlank { uploader?.let { "投稿 · $it" } }, artist, names)
+        }
+    }
+}
+
+private fun JsonObject.dimension(key: String) = long(key)?.takeIf { it in 1..Int.MAX_VALUE.toLong() }?.toInt()
+
+internal fun formatDuration(duration: Double): String {
+    if (duration < 1) return "不足 1 秒"
+    val seconds = duration.toInt()
+    fun two(n: Int) = n.toString().padStart(2, '0')
+    val minutes = if (seconds < 3600) (seconds / 60).toString() else "${seconds / 3600}:${two(seconds / 60 % 60)}"
+    return "$minutes:${two(seconds % 60)}"
 }
 
 internal fun mediaUrl(raw: String?): String? {

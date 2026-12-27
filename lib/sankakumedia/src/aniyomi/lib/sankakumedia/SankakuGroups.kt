@@ -60,11 +60,21 @@ internal data class SankakuCollection(
     val author: String?,
     val accessible: Boolean,
     val score: Long?,
-    val previews: Map<String, String>,
+    val previews: Map<String, Preview>,
     val postIds: List<String>,
     val bookIds: List<String>,
     val seriesIds: List<String>,
 ) {
+    data class Preview(
+        val url: String?,
+        val labels: PostLabels,
+    )
+
+    fun postTitle(index: Int): String {
+        val id = postIds[index]
+        return listOfNotNull("帖子 ${index + 1}", previews[id]?.labels?.caption, "#$id").joinToString(" · ")
+    }
+
     companion object {
         fun parse(data: JsonObject): SankakuCollection? {
             val id = data.text("id")?.takeIf(ENTRY_ID::matches) ?: return null
@@ -81,8 +91,9 @@ internal data class SankakuCollection(
                     data
                         .objects("previews")
                         .mapNotNull { preview ->
-                            val key = preview.text("id") ?: return@mapNotNull null
-                            mediaUrl(preview.text("preview_url"))?.let { key to it }
+                            if (!accessible || !preview.visible()) return@mapNotNull null
+                            val key = preview.text("id")?.takeIf(ENTRY_ID::matches) ?: return@mapNotNull null
+                            key to Preview(preview.cover(), PostLabels.parse(preview, key))
                         }.toMap(),
                 postIds = if (accessible) data.ids("post_ids") else emptyList(),
                 bookIds = if (accessible) data.ids("pool_ids") else emptyList(),

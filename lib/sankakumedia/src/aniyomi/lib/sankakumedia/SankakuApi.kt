@@ -253,12 +253,13 @@ internal class SankakuApi(
     suspend fun related(
         path: String,
         tags: List<String>,
+        excludeIds: Set<String> = emptySet(),
     ): List<SankakuPost> {
         val book = path.startsWith("/books/")
         val id = itemId(if (book) "/books/" else "/posts/", path)
         val query = if (book) "recommended_for_book:$id" else "recommended_for_post:$id"
 
-        fun Listing<SankakuPost>.others() = items.filter { it.path != path }
+        fun Listing<SankakuPost>.others() = items.filter { it.path != path && it.id !in excludeIds }
         val results = list(query, SitePage()).others()
         if (results.isNotEmpty()) return results
         val tag =

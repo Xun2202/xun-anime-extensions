@@ -2,6 +2,8 @@ package aniyomi.lib.sankakumedia
 
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -110,55 +112,91 @@ private val WHITESPACE = Regex("\\s+")
 private val DATE = Regex("\\d{4}-\\d{2}-\\d{2}")
 
 internal class SankakuCursors {
-    private val queries = LinkedHashMap<String, MutableMap<Int, SitePage>>(8, 0.75f, true)
+    private class History {
+        val lock = Mutex()
+        private val positions = linkedMapOf<Int, SitePage>()
 
-    // Keep active feeds independent of short-lived searches. Empty windows are
-    // checkpointed so an explicit retry never scans the same five pages forever.
+        @Synchronized
+        fun get(page: Int) = positions[page] ?: SitePage().takeIf { page == 1 }
+
+        @Synchronized
+        fun nearest(page: Int): Pair<Int, SitePage> {
+            val previous = positions.entries.filter { it.key <= page }.maxByOrNull { it.key }
+            return previous?.toPair() ?: (1 to SitePage())
+        }
+
+        @Synchronized
+        fun skipEmpty(page: Int, next: SitePage) {
+            positions[page] = next
+        }
+
+        @Synchronized
+        fun update(page: Int, next: SitePage?) {
+            // Refreshing an earlier page invalidates all its old successors.
+            if (page == 1) positions.clear() else positions.keys.removeAll { it > page }
+            if (next != null) positions[page + 1] = next
+            if (positions.size > 64) positions.remove(positions.keys.first())
+        }
+    }
+
+    private val queries = LinkedHashMap<String, History>(8, 0.75f, true)
+
+    @Synchronized
+    private fun history(query: String): History {
+        val history = queries.getOrPut(query) { History() }
+        if (queries.size > 10) {
+            val idle = queries.filterValues { it !== history && !it.lock.isLocked }.keys
+            val oldest = idle.firstOrNull { !it.startsWith("feed/") } ?: idle.firstOrNull()
+            oldest?.let { queries.remove(it) }
+        }
+        return history
+    }
+
+    // Anikku can restore a page after the in-memory cursor has been evicted. Only
+    // non-empty responses count as app pages. Keep the actual site cursor and
+    // browsing limit even when recovery spans multiple bounded retry attempts.
     suspend fun <T> load(
         query: String,
         page: Int,
         fetch: suspend (SitePage) -> SankakuApi.Listing<T>,
     ): SankakuApi.Listing<T> {
-        var position = get(query, page) ?: throw IOException("翻页位置已失效，请刷新列表。")
-        repeat(5) {
-            val result = fetch(position)
-            currentCoroutineContext().ensureActive()
-            val next = result.next
-            if (result.items.isNotEmpty() || next == null) {
-                update(query, page, next)
-                return result
+        require(page >= 1)
+        val history = history(query)
+        return history.lock.withLock {
+            var (current, position) = history.nearest(page)
+            val recovering = current < page
+            repeat(5) {
+                currentCoroutineContext().ensureActive()
+                val result = fetch(position)
+                currentCoroutineContext().ensureActive()
+                val next = result.next
+                if (result.items.isNotEmpty() || next == null) {
+                    history.update(current, next)
+                    if (current == page) return@withLock result
+                    if (next == null) return@withLock result.copy(items = emptyList())
+                    current++
+                } else {
+                    history.skipEmpty(current, next)
+                }
+                position = next
             }
-            position = next
+            if (recovering) {
+                throw IOException("正在恢复翻页位置，点重试可继续。")
+            }
+            throw IOException("这一段暂无符合条件的内容，点重试可从下一段继续。")
         }
-        synchronized(this) {
-            queries.getOrPut(query) { linkedMapOf() }[page] = position
-            trim()
-        }
-        throw IOException("这一段暂无符合条件的内容，点重试可从下一段继续。")
     }
 
-    @Synchronized
     fun get(
         query: String,
         page: Int,
-    ): SitePage? = queries[query]?.get(page) ?: SitePage().takeIf { page == 1 }
+    ): SitePage? = history(query).get(page)
 
-    @Synchronized
     fun update(
         query: String,
         page: Int,
         next: SitePage?,
-    ) {
-        if (page == 1) queries.remove(query)
-        val cursors = queries.getOrPut(query) { linkedMapOf() }
-        if (next == null) cursors.remove(page + 1) else cursors[page + 1] = next
-        if (cursors.size > 64) cursors.remove(cursors.keys.first())
-        trim()
-    }
-
-    private fun trim() {
-        if (queries.size > 10) queries.remove(queries.keys.firstOrNull { !it.startsWith("feed/") } ?: queries.keys.first())
-    }
+    ) = history(query).update(page, next)
 }
 
 internal data class MediaVariant(

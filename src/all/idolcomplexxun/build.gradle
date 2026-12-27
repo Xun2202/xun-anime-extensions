@@ -1,7 +1,7 @@
 ext {
     extName = 'Idol Complex Xun'
     extClass = '.IdolComplexXun'
-    extVersionCode = 4
+    extVersionCode = 5
     isNsfw = true
 }
 
