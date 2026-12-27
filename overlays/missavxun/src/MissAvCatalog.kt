@@ -8,6 +8,9 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
@@ -40,10 +43,13 @@ internal object SearchText {
     }
 }
 
+private class InvalidPageRequest(status: Int) : IOException("MissAV 请求失败（HTTP $status），请重试")
+
 internal fun checkStatus(status: Int, challenge: Boolean = false) {
     when {
         challenge || status == 403 -> throw IOException("MissAV 要求验证或拒绝了请求，请在 WebView 打开来源确认后重试（HTTP $status）")
         status == 429 -> throw IOException("MissAV 请求过于频繁，请稍后重试（HTTP 429）")
+        status in listOf(400, 404, 410, 422) -> throw InvalidPageRequest(status)
         status !in 200..299 -> throw IOException("MissAV 请求失败（HTTP $status），请重试")
     }
 }
@@ -51,6 +57,7 @@ internal fun checkStatus(status: Int, challenge: Boolean = false) {
 @Serializable
 private class SearchResponse(
     val recommId: String? = null,
+    val numberNextRecommsCalls: Int? = null,
     val recomms: List<Suggestion>,
 )
 
@@ -71,7 +78,7 @@ private class Suggestion(val id: String, val values: Metadata? = null) {
             else -> "$code $title"
         }
         val prefix = values?.dm?.takeIf { it > 0 }?.let { "/dm$it" }.orEmpty()
-        return Entry("$prefix/en/$id", label, "https://fourhoi.com/$base/cover-t.jpg")
+        return Entry("$prefix/en/$id", label, MissAvCovers.thumbnail(base))
     }
 }
 
@@ -89,10 +96,15 @@ internal class MissAvCatalog(
 ) {
     private class Cursor {
         val lock = Mutex()
+        var state = Position()
+    }
+
+    private class Position {
         val seen = mutableSetOf<String>()
-        var lastPage = 0
-        var lastResult: Listing? = null
+        var page = 0
+        var result = Listing(emptyList(), false)
         var next: String? = null
+        var calls: Int? = null
     }
 
     private val sessions = object : LinkedHashMap<String, Cursor>(8, 0.75f, true) {
@@ -111,32 +123,76 @@ internal class MissAvCatalog(
         }
     }
 
+    private suspend fun request(query: String, next: String?, count: Int): SearchResponse {
+        val raw = if (next == null) MissAvApi.searchData(query) else MissAvApi.recommData
+        val payload = if (count == MissAvApi.RESULT_COUNT) {
+            raw
+        } else {
+            val params = json.parseToJsonElement(raw).jsonObject
+            JsonObject(params + ("count" to JsonPrimitive(count))).toString()
+        }
+        val url = if (next == null) MissAvApi.searchURL(uuid()) else MissAvApi.recommURL(next)
+        return post(url, payload)
+    }
+
+    private fun Position.accept(response: SearchResponse, pages: Int) {
+        val size = MissAvApi.RESULT_COUNT
+        val entries = response.recomms.map { it.entry() }
+        if (entries.isNotEmpty() && entries.all { it == null }) throw IOException("MissAV 搜索结果格式异常")
+        val items = mutableListOf<Entry>()
+        val before = seen.size
+        entries.forEachIndexed { index, item ->
+            if (item != null && seen.add(item.url.substringAfterLast('/')) && index >= (pages - 1) * size) {
+                items.add(item)
+            }
+        }
+        next = response.recommId?.takeIf {
+            it.isNotBlank() && seen.size > before && entries.size >= pages * size
+        }
+        calls = response.numberNextRecommsCalls
+        page += pages
+        result = Listing(items, next != null)
+    }
+
+    // The service has a mutable next-page cursor, not a numeric offset. Rebuild
+    // up to the requested page in small batches, without emitting earlier pages.
+    private suspend fun restore(query: String, page: Int): Position {
+        val fresh = Position()
+        while (fresh.page < page) {
+            val pages = minOf(5, page - fresh.page)
+            fresh.accept(request(query, fresh.next, pages * MissAvApi.RESULT_COUNT), pages)
+            if (fresh.next == null) break
+        }
+        if (fresh.page < page) fresh.result = Listing(emptyList(), false)
+        return fresh
+    }
+
     suspend fun search(input: String, page: Int): Listing {
         val query = SearchText.normalize(input)
         require(query.isNotBlank() && page > 0)
-        val cursor = synchronized(sessions) {
-            if (page == 1) Cursor().also { sessions[query] = it } else sessions[query]
-        } ?: throw IOException("搜索已过期，请刷新第一页")
+        val cursor = synchronized(sessions) { sessions.getOrPut(query) { Cursor() } }
         return cursor.lock.withLock {
-            if (page == cursor.lastPage) return@withLock checkNotNull(cursor.lastResult)
-            if (page != cursor.lastPage + 1) throw IOException("搜索页码不连续，请刷新第一页")
-            val response: SearchResponse = if (page == 1) {
-                post(MissAvApi.searchURL(uuid()), MissAvApi.searchData(query))
-            } else {
-                val id = cursor.next ?: return@withLock Listing(emptyList(), false)
-                post(MissAvApi.recommURL(id), MissAvApi.recommData)
+            val state = cursor.state
+            if (page > 1 && page == state.page) return@withLock state.result
+            if (page > 1 && page == state.page + 1) {
+                val id = state.next ?: return@withLock Listing(emptyList(), false)
+                val response = try {
+                    request(query, id, MissAvApi.RESULT_COUNT)
+                } catch (_: InvalidPageRequest) {
+                    null
+                }
+                // If an earlier request reached the server but its response was
+                // lost, retrying the same cursor can silently skip a whole page.
+                val previous = state.calls
+                val current = response?.numberNextRecommsCalls
+                if (response != null && (previous == null || current == null || current <= previous + 1)) {
+                    state.accept(response, 1)
+                    return@withLock state.result
+                }
             }
-            val entries = response.recomms.mapNotNull { it.entry() }
-            if (response.recomms.isNotEmpty() && entries.isEmpty()) throw IOException("MissAV 搜索结果格式异常")
-            val items = entries.filter { cursor.seen.add(it.url.substringAfterLast('/')) }
-            val next = response.recommId?.takeIf {
-                it.isNotBlank() && items.isNotEmpty() && response.recomms.size >= MissAvApi.RESULT_COUNT
-            }
-            Listing(items, next != null).also {
-                cursor.next = next
-                cursor.lastPage = page
-                cursor.lastResult = it
-            }
+            val fresh = restore(query, page)
+            cursor.state = fresh
+            fresh.result
         }
     }
 

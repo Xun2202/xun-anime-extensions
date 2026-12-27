@@ -5,7 +5,12 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.Headers.Companion.headersOf
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
 import org.jsoup.Jsoup
 import org.junit.Assert.assertEquals
@@ -21,9 +26,9 @@ class MissAvXunTest {
     private fun catalog(send: (Request) -> String) =
         MissAvCatalog({ "test" }, { headersOf("Origin", "https://missav.live") }, json) { send(it) }
 
-    private fun response(cursor: String, count: Int = 24): String {
+    private fun response(cursor: String, count: Int = 24, calls: Int = 0): String {
         val entries = (1..count).joinToString(",") { """{"id":"$cursor-$it","values":{"dm":1,"title_en":"Example"}}""" }
-        return """{"recommId":"$cursor","recomms":[$entries],"numberNextRecommsCalls":0}"""
+        return """{"recommId":"$cursor","recomms":[$entries],"numberNextRecommsCalls":$calls}"""
     }
 
     @Test
@@ -130,5 +135,116 @@ class MissAvXunTest {
         assertEquals("https://missav.live/x/a.m3u8", MissAvPages.playlist(packed))
         assertThrows(IOException::class.java) { MissAvPages.listing(Jsoup.parse("<form id=challenge-form></form>", base), 1) }
         assertThrows(IOException::class.java) { MissAvPages.playlist(detail) }
+    }
+
+    private fun Request.count(): Int {
+        val data = Buffer().also { body!!.writeTo(it) }.readUtf8()
+        return json.parseToJsonElement(data).jsonObject.getValue("count").jsonPrimitive.content.toInt()
+    }
+
+    @Test
+    fun evictedSearchAndColdPageAreRestoredWithoutRefreshingOrRepeatingFirstPage() = runBlocking {
+        val sizes = mutableListOf<Int>()
+        val api = catalog {
+            val size = it.count()
+            sizes.add(size)
+            if (it.url.encodedPath.endsWith("/items/a")) response("b", size) else response("a", size)
+        }
+        api.search("original", 1)
+        repeat(10) { api.search("q$it", 1) }
+        val second = api.search("original", 2)
+        assertEquals("/dm1/en/a-25", second.items.first().url)
+        assertEquals(24, second.items.size)
+        assertEquals(second, api.search("original", 2))
+        assertEquals("/dm1/en/b-1", api.search("original", 3).items.first().url)
+        assertEquals(listOf(48, 24), sizes.drop(11))
+        assertEquals("/dm1/en/b-25", api.search("cold", 7).items.first().url)
+        assertEquals(listOf(120, 48), sizes.takeLast(2))
+    }
+
+    @Test
+    fun expiredCursorOrSkippedPageRestartsOnceButRateLimitsAreNotRetried() = runBlocking {
+        for (status in listOf(400, 404, 410, 422, 200, 403, 429, 503)) {
+            var requests = 0
+            val api = catalog {
+                when (++requests) {
+                    1 -> response("a")
+                    2 -> {
+                        checkStatus(status)
+                        response("skipped", calls = 2)
+                    }
+                    else -> response("a", it.count())
+                }
+            }
+            api.search("example", 1)
+            if (status in listOf(403, 429, 503)) {
+                assertTrue(runCatching { api.search("example", 2) }.exceptionOrNull() is IOException)
+                assertEquals(2, requests)
+            } else {
+                assertEquals("/dm1/en/a-25", api.search("example", 2).items.first().url)
+                assertEquals(3, requests)
+            }
+        }
+    }
+
+    @Test
+    fun interruptedRecoveryCanRetryTheSamePageAndPartialPagesTerminate() = runBlocking {
+        var calls = 0
+        val api = catalog {
+            if (++calls == 1) throw IOException("offline")
+            response("a", 27)
+        }
+        assertTrue(runCatching { api.search("example", 2) }.exceptionOrNull() is IOException)
+        val page = api.search("example", 2)
+        assertEquals(3, page.items.size)
+        assertFalse(page.hasNext)
+        assertEquals(Listing(emptyList(), false), api.search("example", 3))
+        assertEquals(2, calls)
+    }
+
+    private fun coverCalls(url: String, vararg codes: Int): List<Request> {
+        val requests = mutableListOf<Request>()
+        val client = OkHttpClient.Builder()
+            .addInterceptor(MissAvCovers { "https://missav.live" })
+            .addInterceptor {
+                val code = codes[requests.size]
+                requests.add(it.request())
+                if (code == -1) throw IOException("timeout")
+                val mime = if (code == 200) "image/jpeg" else "text/html"
+                Response.Builder().request(it.request()).protocol(Protocol.HTTP_1_1)
+                    .code(code).message("fixture").body("body".toResponseBody(mime.toMediaType())).build()
+            }
+            .build()
+        client.newCall(Request.Builder().url(url).build()).execute().close()
+        return requests
+    }
+
+    @Test
+    fun searchAndRelatedUseCurrentCoverAndOldCoversRecoverOnlyWhenNeeded() = runBlocking {
+        val thumb = "https://fourhoi.mrstcdn.store/abc-001/cover-t.jpg"
+        val old = "https://fourhoi.com/abc-001/cover-t.jpg"
+        val one = """{"recomms":[{"id":"abc-001-chinese-subtitle"}]}"""
+        assertEquals(thumb, catalog { one }.search("test", 1).items.single().cover)
+        assertEquals(thumb, catalog { """[{"json":$one}]""" }.related("/en/other").single().cover)
+        assertEquals(thumb, coverCalls(old, 200).single().url.toString())
+        val fallback = coverCalls(thumb, 403, 200)
+        assertEquals("https://missav.live/", fallback.first().header("Referer"))
+        assertEquals(thumb.replace("cover-t", "cover-n"), fallback.last().url.toString())
+        assertEquals(old, coverCalls(thumb, -1, 503, 200).last().url.toString())
+        assertEquals(1, coverCalls(thumb, 429).size)
+    }
+
+    @Test
+    fun unrelatedImagesVideoAndSignedAddressesAreNotRewritten() {
+        for (url in listOf(
+            "https://fourhoi.com/abc-001/cover-t.jpg?token=sample",
+            "https://fourhoi.com/abc-001/preview.mp4",
+            "https://other.example/abc-001/cover-t.jpg",
+            "http://127.0.0.1:8081/m3u8",
+        )) {
+            val request = coverCalls(url, 403).single()
+            assertEquals(url, request.url.toString())
+            assertEquals(null, request.header("Referer"))
+        }
     }
 }

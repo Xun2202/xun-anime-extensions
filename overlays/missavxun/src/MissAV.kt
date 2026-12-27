@@ -27,6 +27,7 @@ import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.jsonInstance
 import kotlinx.serialization.json.Json
 import okhttp3.Headers
+import okhttp3.OkHttpClient
 import org.jsoup.nodes.Document
 import java.io.IOException
 
@@ -50,6 +51,8 @@ abstract class MissAV : AniSource(), ConfigurableAnimeSource {
         }
     }
     private val streams by lazy { M3u8Integration(client) }
+
+    override fun OkHttpClient.Builder.configureClient() = addInterceptor(MissAvCovers { baseUrl })
 
     override val supportsLatest = true
     override val hasRelatedAnime = true
