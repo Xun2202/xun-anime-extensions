@@ -44,3 +44,9 @@ dependencies {
     testImplementation(libs.bundles.common)
     testImplementation(project(":extensions-lib"))
 }
+
+// The upstream source processor expects @Source in every compilation. Unit tests
+// consume the generated main class and must not generate another extension.
+tasks.matching { it.name.startsWith("ksp") && it.name.endsWith("UnitTestKotlin") }.configureEach {
+    enabled = false
+}
